@@ -14,3 +14,6 @@ make fmt
 make fmt-check
 ```
 
+GitHub Actions runs `make ci` on pushes and pull requests. It checks formatting,
+builds all targets and features, then runs the same tests and Clippy checks.
+

@@ -1,0 +1,8 @@
+bbb_clip.ts is a packet-aligned MPEG-TS excerpt of Big Buck Bunny.
+
+Copyright (c) 2008, Blender Foundation / www.bigbuckbunny.org
+Licensed under Creative Commons Attribution 3.0:
+https://creativecommons.org/licenses/by/3.0/
+
+Source and attribution terms: https://peach.blender.org/about/
+The excerpt is used as a demuxer test fixture.

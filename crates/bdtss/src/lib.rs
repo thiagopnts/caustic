@@ -1,0 +1,113 @@
+//! A small, allocation-conscious **MPEG-TS (transport stream) demuxer**.
+//!
+//! `bdtss` turns a byte stream of 188-byte transport packets into parsed units:
+//! the Program Association Table (PAT), Program Map Tables (PMT), and
+//! reassembled PES packets with their PTS/DTS timestamps. It handles the
+//! continuity-counter reassembly, PSI section assembly with CRC verification,
+//! and PES depacketization that a real receiver needs.
+//!
+//! # Demuxing a stream
+//!
+//! The [`Demuxer`] is an [`Iterator`] over [`DemuxerData`]. Each item is a
+//! [`DataKind::Pat`], [`DataKind::Pmt`], or [`DataKind::Pes`], tagged with the
+//! PID it arrived on. Malformed packets and sections are skipped silently;
+//! only an underlying reader error surfaces, as `Some(Err(_))`.
+//!
+//! ```no_run
+//! use bdtss::{Demuxer, DataKind, StreamType};
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let file = std::fs::File::open("stream.ts")?;
+//! let mut video_pid = None;
+//!
+//! for unit in Demuxer::new(file) {
+//!     let unit = unit?;
+//!     match unit.kind {
+//!         DataKind::Pmt(pmt) => {
+//!             for es in &pmt.elementary_streams {
+//!                 if matches!(es.stream_type, StreamType::H264 | StreamType::Hevc) {
+//!                     video_pid = Some(es.pid);
+//!                 }
+//!             }
+//!         }
+//!         DataKind::Pes(pes) if Some(unit.pid) == video_pid => {
+//!             // `pes.data` is a zero-copy `Bytes` slice; `pes.pts` is 90 kHz.
+//!             let _ = (pes.data, pes.pts.map(|t| t.as_micros()));
+//!         }
+//!         _ => {}
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Intercepting custom PIDs
+//!
+//! Install a callback with [`Demuxer::with_parser`] to handle PIDs the demuxer
+//! doesn't parse itself (SCTE-35, private data). Return
+//! [`ParseOutcome::Skip`] to consume the group, or [`ParseOutcome::Continue`]
+//! to fall through to standard parsing.
+//!
+//! ```no_run
+//! use bdtss::{Demuxer, ParseOutcome};
+//!
+//! # fn main() -> std::io::Result<()> {
+//! # let file = std::fs::File::open("stream.ts")?;
+//! const SCTE35_PID: u16 = 500;
+//! let demuxer = Demuxer::new(file).with_parser(|packets| {
+//!     if packets.first().map(|p| p.header.pid) == Some(SCTE35_PID) {
+//!         // ... handle the splice info ...
+//!         ParseOutcome::Skip(Vec::new())
+//!     } else {
+//!         ParseOutcome::Continue
+//!     }
+//! });
+//! # let _ = demuxer;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Container framing
+//!
+//! Raw 188-byte TS is the default. For M2TS/BDAV (192-byte) or DVB-FEC
+//! (204-byte) framing, construct with [`Demuxer::with_packet_size`], or sniff
+//! the framing from a sample with [`detect_packet_size`].
+//!
+//! # Low-level parsers
+//!
+//! The building blocks are public too: [`parse_packet`], [`parse_pes`],
+//! [`parse_pat_section`], and [`parse_pmt_section`] each parse one unit and
+//! return a [`ParseError`] on malformed input. None of them ever panic.
+//!
+//! # Crate features
+//!
+//! - `serde` — derive `serde::Serialize` / `serde::Deserialize` for all public
+//!   data types. Off by default.
+//! - `tracing` — instrument parsing and reassembly with metadata-only spans.
+//!   Off by default.
+//!
+//! Diagnostics use [`log`]; applications configure their own logger.
+
+#![forbid(unsafe_code)]
+
+mod accumulator;
+mod crc;
+mod demuxer;
+mod error;
+mod packet;
+mod pes;
+mod psi;
+
+pub use demuxer::{
+    DataKind, Demuxer, DemuxerData, PacketSize, PacketsParser, ParseOutcome,
+    detect_packet_size,
+};
+pub use error::ParseError;
+pub use packet::{Packet, PacketHeader, SYNC_BYTE, TS_PACKET_SIZE, parse_packet};
+pub use pes::{Pes, Timestamp, is_pes_payload, parse_pes};
+pub use psi::{
+    ElementaryStream, PID_PAT, Pat, PatProgram, Pmt, StreamType, parse_pat_section,
+    parse_pmt_section,
+};
+
+pub use bytes::Bytes;

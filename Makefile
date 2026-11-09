@@ -13,6 +13,7 @@ verify:
 	cargo test --workspace --locked
 	cargo test --workspace --no-default-features --locked
 	cargo test --workspace --no-default-features --features tracing --locked
+	cargo test --workspace --no-default-features --features serde --locked
 	cargo test --workspace --all-features --locked
 	cargo test --workspace --all-features --examples --locked
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
