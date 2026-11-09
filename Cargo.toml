@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Thiago Pontes github@thiago.me"]
+license = "LGPL-3.0-only"
+
+[workspace.dependencies]
+bytes = "1"
+thiserror = "2"
+log = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "tracing-log"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+exhaustive_enums = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
