@@ -1,0 +1,92 @@
+#ifndef CAUSTIC_SRT_SHIM_H
+#define CAUSTIC_SRT_SHIM_H
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    int64_t duration_us;
+    uint64_t sent_packets;
+    uint64_t sent_bytes;
+    uint64_t sent_unique_packets;
+    uint64_t sent_unique_bytes;
+    uint64_t retrans_packets;
+    uint64_t retrans_bytes;
+    uint64_t recv_packets;
+    uint64_t recv_bytes;
+    uint64_t recv_unique_packets;
+    uint64_t recv_unique_bytes;
+    uint64_t recv_retrans;
+    uint64_t recv_retrans_bytes;
+    uint64_t lost_packets;
+    uint64_t recv_loss;
+    double send_loss_rate;
+    double recv_loss_rate;
+    uint64_t sent_total_bytes;
+    uint64_t recv_total_bytes;
+    uint64_t sent_unique_total_bytes;
+    uint64_t recv_unique_total_bytes;
+    uint64_t recv_loss_bytes;
+    uint64_t retrans_total_bytes;
+    uint64_t recv_retrans_total_bytes;
+    uint64_t sent_drop_total_bytes;
+    uint64_t recv_drop_total_bytes;
+    uint64_t recv_belated_total_bytes;
+    uint64_t recv_undecrypt_total_bytes;
+    double mbps_send_rate;
+    double mbps_recv_rate;
+    int64_t rtt_us;
+    int64_t rtt_var_us;
+    double rtt_factor;
+    size_t flight_size;
+    size_t flow_window;
+    size_t send_buf_packets;
+    size_t send_buf_available;
+    size_t send_buf_bytes;
+    size_t recv_buf_packets;
+    size_t recv_buf_available;
+    size_t recv_buf_bytes;
+    int64_t us_since_last_recv;
+    int64_t negotiated_latency_us;
+    uint32_t packet_receive_rate;
+    uint32_t estimated_bandwidth;
+    int64_t pkt_send_period_us;
+    double mbps_max_bw;
+    int64_t ms_snd_buf;
+    int64_t ms_rcv_buf;
+    uint32_t smooth_bw;
+    uint32_t smooth_delivery;
+    uint64_t sent_acks;
+    uint64_t sent_naks;
+    uint64_t sent_ackacks;
+    uint64_t recv_acks;
+    uint64_t recv_naks;
+    uint64_t recv_ackacks;
+    uint64_t recv_dropped;
+    uint64_t recv_dropped_bytes;
+    uint64_t recv_belated;
+    uint64_t recv_belated_bytes;
+    uint64_t recv_undecrypt;
+    uint64_t recv_undecrypt_bytes;
+    uint64_t sent_dropped;
+    uint64_t sent_dropped_bytes;
+    uint64_t sent_km;
+    uint64_t recv_km;
+    int32_t snd_km_state;
+    int32_t rcv_km_state;
+    uint32_t peer_error_code;
+    int64_t snd_duration_us;
+    size_t congestion_window;
+    int32_t reorder_tolerance;
+    int32_t reorder_distance;
+    int64_t rcv_avg_belated_time_us;
+    uint64_t snd_filter_extra;
+    uint64_t rcv_filter_extra;
+    uint64_t rcv_filter_supply;
+    uint64_t rcv_filter_loss;
+    int32_t negotiated_mss;
+    int32_t negotiated_fc;
+    int64_t ms_snd_tsbpd_delay_us;
+    int64_t ms_rcv_tsbpd_delay_us;
+} LsrtStats;
+
+#endif

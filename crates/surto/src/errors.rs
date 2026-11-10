@@ -79,6 +79,18 @@ pub const REJ_X_UNAVAILABLE: RejectReason = HandshakeType(1503);
 /// — the only code defined by the SRT spec. Matches C++ `EFILE = 4000`.
 pub const PEER_ERROR_FILE_SYSTEM: u32 = 4000;
 
+/// A transport backend failure with its operation and native error code.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("srt: {operation} failed (backend code {code}): {message}")]
+pub struct BackendError {
+    /// The backend operation that failed.
+    pub operation: &'static str,
+    /// The backend's error code.
+    pub code: i32,
+    /// The backend's diagnostic message.
+    pub message: String,
+}
+
 /// Sentinel errors for common connection conditions.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -116,4 +128,35 @@ pub enum Error {
     /// The peer sent a shutdown control packet.
     #[error("srt: peer shutdown")]
     PeerShutdown,
+
+    /// The selected backend does not implement the requested operation.
+    #[error("srt: unsupported operation: {0}")]
+    UnsupportedOperation(&'static str),
+
+    /// A transport backend operation failed.
+    #[error("{0}")]
+    Backend(#[from] BackendError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_and_group_errors_preserve_backend_sources() {
+        let backend = BackendError {
+            operation: "send",
+            code: 2001,
+            message: "connection lost".into(),
+        };
+        let connection_error = crate::conn::Error::from(backend.clone());
+        let group_error = Error::from(backend.clone());
+        for error in [
+            &connection_error as &dyn std::error::Error,
+            &group_error as &dyn std::error::Error,
+        ] {
+            let source = error.source().unwrap().downcast_ref::<BackendError>();
+            assert_eq!(source, Some(&backend));
+        }
+    }
 }

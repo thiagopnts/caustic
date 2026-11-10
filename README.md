@@ -8,6 +8,9 @@ Personal crates for multimedia and other stuff.
 combinations, and checks Clippy. The full check requires Linux for the optional
 io_uring benchmark.
 
+The [libsrt-rs](crates/libsrt-rs/README.md) backend requires a C compiler,
+`pkg-config`, and libsrt development headers (version 1.5 or newer).
+
 ```sh
 make check
 make fmt

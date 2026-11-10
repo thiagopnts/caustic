@@ -190,6 +190,14 @@ pub enum Error {
     /// valid range.
     #[error("srt: invalid value for socket option")]
     InvalidOptionValue,
+
+    /// The selected backend does not implement the requested operation.
+    #[error("srt: unsupported operation: {0}")]
+    UnsupportedOperation(&'static str),
+
+    /// A transport backend operation failed.
+    #[error("{0}")]
+    Backend(#[from] crate::errors::BackendError),
 }
 
 /// An application-level signal emitted by the connection.
