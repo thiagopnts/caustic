@@ -1,0 +1,53 @@
+# radiant
+
+Typed fan-out used in caustic.
+
+## Usage
+
+```rust
+use lumen::codec::{Aac, H264};
+use lumen::stage::Emit;
+use lumen::track::TrackEvent;
+use radiant::{BroadcastWriter, Config, Lag, TrackError, TrackReader, broadcast};
+
+fn fan_out(events: Vec<TrackEvent>) -> Result<(BroadcastWriter, TrackReader<H264>), TrackError> {
+    let (mut writer, reader) = broadcast(Config::default());
+    for event in events {
+        writer.emit(event); // a demuxer's events go straight in
+    }
+    let (video, _audio): (TrackReader<H264>, Vec<TrackReader<Aac>>) = reader.select_with(Lag::Live)?;
+    Ok((writer, video))
+}
+```
+
+- A broadcast is a set of tracks; each track is a ring of groups (a GOP, or a
+  run of audio frames), each a sequence of frames every reader shares. This
+  is the model `moq-net` uses on the wire.
+- The writer never blocks. A reader that falls behind skips whole groups, a
+  late joiner starts at the newest group, and no reader ever receives a group
+  with a hole.
+- `Lag::Live` keeps latency bounded; `Lag::Sequential` drains everything
+  retained.
+- Tracks change only through `TrackEvent`s; nothing times out. Outputs follow
+  the catalog through `BroadcastReader::tracks`, which reports every
+  addition, update, and removal, even ones the catalog coalesced.
+- `select` destructures the catalog into typed readers: tuples, `Option`,
+  `Vec`, arrays, and selectors of your own.
+
+## Features
+
+All features are opt-in:
+
+- `tracing`: metadata-only spans around writes, reads, and track
+  announcements.
+
+Diagnostics use `log`; applications configure the logger.
+
+## Development
+
+Run `cargo test -p radiant --all-features`, or `make check` for workspace
+formatting, feature tests, and Clippy.
+
+## License
+
+LGPL-3.0-only. See [LICENSE](LICENSE), [COPYING](COPYING), and [NOTICE](NOTICE).
