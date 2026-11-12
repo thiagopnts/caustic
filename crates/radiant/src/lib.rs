@@ -57,6 +57,7 @@
 mod broadcast;
 mod catalog;
 mod error;
+mod hub;
 mod select;
 mod track;
 
@@ -64,7 +65,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use broadcast::{BroadcastReader, BroadcastWriter, Config, TrackHandle, broadcast};
 pub use catalog::{Catalog, CatalogEntry, TrackChange, Tracks};
-pub use error::TrackError;
+pub use error::{PublishError, TrackError};
+pub use hub::{Disconnect, Hub, HubConfig, HubEvent, HubEvents, Publish, Publisher};
 pub use select::{Select, Selection};
 pub use track::{Delivery, End, Lag, TrackReader};
 

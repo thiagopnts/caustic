@@ -106,6 +106,15 @@ impl TsDemux {
         self
     }
 
+    /// Continues a stream that already lists `tracks`, as a new session of a
+    /// reconnecting source does: the first PMT is reconciled against them,
+    /// so the tracks it no longer declares are removed and the others
+    /// continue. A publisher's `tracks()` are such a list.
+    pub fn continuing(mut self, tracks: Vec<TrackInfo>) -> Self {
+        self.program.table = TrackTable::with_tracks(tracks);
+        self
+    }
+
     /// Starts a new input session, as after a reconnect.
     ///
     /// The next push first finishes the frames the parsers hold, forgets the

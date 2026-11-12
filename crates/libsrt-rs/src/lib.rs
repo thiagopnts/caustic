@@ -34,6 +34,8 @@ pub mod io;
 mod native;
 #[cfg(feature = "runtime")]
 mod reactor;
+#[cfg(feature = "waveguide")]
+pub mod waveguide;
 
 #[cfg(feature = "runtime")]
 pub use io::{

@@ -691,3 +691,35 @@ fn rebasing_moves_the_clips_cue_with_its_timeline() {
     let video = frames::<H264>(&events, 256);
     assert_eq!(video[0].dts(), ticks(90_000));
 }
+
+#[test]
+fn a_continuing_demux_reconciles_its_first_pmt_against_the_old_tracks() {
+    // An earlier session declared video and two audio tracks; the new one's
+    // PMT drops the second audio and adds a third.
+    let earlier = run(
+        TsDemux::new(),
+        [{
+            let mut ts = Ts::new();
+            ts.pat(&[(1, 0x1000)]).pmt(
+                0x1000,
+                1,
+                &[es(0x1B, 0x100), es(0x0F, 0x101), es(0x0F, 0x102)],
+            );
+            ts.bytes()
+        }],
+    );
+    let tracks: Vec<TrackInfo> = added(&earlier).into_iter().cloned().collect();
+
+    let mut ts = Ts::new();
+    ts.pat(&[(1, 0x1000)]).pmt(
+        0x1000,
+        1,
+        &[es(0x1B, 0x100), es(0x0F, 0x101), es(0x0F, 0x103)],
+    );
+    let events = run(TsDemux::new().continuing(tracks), [ts.bytes()]);
+    assert_eq!(
+        changes(&events),
+        ["-258", "+259 Aac"],
+        "the others continue"
+    );
+}

@@ -138,6 +138,13 @@ pub struct TrackTable {
 }
 
 impl TrackTable {
+    /// A table that already lists `tracks`: a new session of a stream
+    /// continuing an earlier one's, whose first version is reconciled
+    /// against them.
+    pub fn with_tracks(tracks: Vec<TrackInfo>) -> Self {
+        Self { tracks }
+    }
+
     /// Applies a new version of the table.
     #[cfg_attr(
         feature = "tracing",

@@ -67,9 +67,18 @@ pub struct TrackReader<C: Codec> {
 
 impl<C: Codec> TrackReader<C> {
     pub(crate) fn new(ring: Arc<Ring<C>>, entry: CatalogEntry, lag: Lag) -> Self {
+        // A reader that subscribes before the track's first frame reads from
+        // it; one that joins later starts at the newest group.
+        let cursor = {
+            let state = lock(&ring.state);
+            Cursor {
+                position: state.groups.is_empty().then_some((state.first_seq, 0)),
+                skipped: 0,
+            }
+        };
         Self {
             ring,
-            cursor: Cursor::default(),
+            cursor,
             lag,
             entry,
             end: None,

@@ -312,16 +312,21 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "libsrt-rs"
 version = "0.1.0"
 dependencies = [
+ "bdtss",
+ "bytes",
  "cc",
  "libc",
  "log",
+ "lumen",
  "pkg-config",
+ "radiant",
  "socket2",
  "surto",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "waveguide",
 ]
 
 [[package]]
@@ -626,6 +631,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "bdtss",
  "bytes",
  "cipher",
  "ctr",
@@ -635,14 +641,17 @@ dependencies = [
  "io-uring",
  "libc",
  "log",
+ "lumen",
  "md-5",
  "pbkdf2",
+ "radiant",
  "sha1",
  "socket2",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "waveguide",
 ]
 
 [[package]]
@@ -702,6 +711,7 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
@@ -851,6 +861,21 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "waveguide"
+version = "0.1.0"
+dependencies = [
+ "bdtss",
+ "bytes",
+ "log",
+ "lumen",
+ "radiant",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "windows-link"

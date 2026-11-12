@@ -7,7 +7,7 @@ use std::mem::discriminant;
 use std::sync::{Arc, Mutex};
 
 use lumen::codec::{AnyFrame, Codec, FrameVisitor, Kind, ParamsVisitor};
-use lumen::frame::Frame;
+use lumen::frame::{Frame, FrameFlags};
 use lumen::stage::Emit;
 use lumen::track::{TrackEvent, TrackId, TrackInfo};
 use tokio::sync::watch;
@@ -54,6 +54,7 @@ pub fn broadcast(config: Config) -> (BroadcastWriter, BroadcastReader) {
         slots: Vec::new(),
         config,
         generations: 0,
+        broken: Vec::new(),
     };
     (writer, BroadcastReader { shared })
 }
@@ -82,6 +83,8 @@ pub struct BroadcastWriter {
     slots: Vec<Published>,
     config: Config,
     generations: u64,
+    /// Tracks whose next frame follows a break in the source.
+    broken: Vec<TrackId>,
 }
 
 impl BroadcastWriter {
@@ -135,6 +138,7 @@ impl BroadcastWriter {
                 info.params.name()
             );
             self.slots[index].ring.end(End::Replaced);
+            self.mend(info.id);
             let slot = self.open(info);
             self.slots[index] = slot;
             return;
@@ -169,7 +173,11 @@ impl BroadcastWriter {
         });
     }
 
-    fn write_any(&mut self, id: TrackId, frame: AnyFrame) {
+    fn write_any(&mut self, id: TrackId, mut frame: AnyFrame) {
+        if let Some(index) = self.broken.iter().position(|&broken| broken == id) {
+            self.broken.swap_remove(index);
+            *frame.flags_mut() |= FrameFlags::DISCONTINUITY;
+        }
         // A frame for a track never announced, or already removed, has no
         // description to go by.
         if let Some(slot) = self.slots.iter().find(|slot| slot.entry.info.id == id) {
@@ -235,9 +243,16 @@ impl BroadcastWriter {
         };
         log::debug!("track {id} removed");
         let slot = self.slots.remove(index);
+        self.mend(id);
         self.update_catalog(|catalog| catalog.tracks.retain(|e| e.info.id != id));
         lock(&self.shared.published).retain(|p| p.entry.info.id != id);
         slot.ring.end(End::Removed);
+    }
+
+    /// Forgets a break for a track that ended before its next frame: the
+    /// generation that may take its id has nothing to continue.
+    fn mend(&mut self, id: TrackId) {
+        self.broken.retain(|&broken| broken != id);
     }
 
     fn position(&self, id: TrackId) -> Option<usize> {
@@ -259,6 +274,10 @@ impl Emit<TrackEvent> for BroadcastWriter {
             TrackEvent::Added(info) => self.announce(info),
             TrackEvent::Removed(id) => self.remove(id),
             TrackEvent::Frame(id, frame) => self.write_any(id, frame),
+            // The source broke off: each track's next frame says so.
+            TrackEvent::Discontinuity => {
+                self.broken = self.slots.iter().map(|slot| slot.entry.info.id).collect();
+            }
             other => log::debug!("ignoring an unknown track event: {other:?}"),
         }
     }
@@ -338,6 +357,16 @@ impl<C: Codec> fmt::Debug for TrackHandle<C> {
 #[derive(Clone)]
 pub struct BroadcastReader {
     shared: Arc<Shared>,
+}
+
+impl fmt::Debug for BroadcastReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let catalog = self.shared.catalog.borrow();
+        f.debug_struct("BroadcastReader")
+            .field("tracks", &catalog.tracks.len())
+            .field("closed", &catalog.closed)
+            .finish()
+    }
 }
 
 impl BroadcastReader {

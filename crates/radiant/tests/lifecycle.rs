@@ -164,6 +164,43 @@ async fn reconnects_reconcile_against_the_last_pmt() {
 }
 
 #[tokio::test]
+async fn a_break_flags_the_next_frame_of_the_tracks_it_interrupted() {
+    let (mut writer, reader) = broadcast(Config::default());
+    let mut table = TrackTable::default();
+    table.apply(pmt(&[VIDEO, AUDIO_1, AUDIO_2]), &mut writer);
+    let mut video = reader.track::<H264>(VIDEO, Lag::Sequential).unwrap();
+    writer.emit(TrackEvent::frame(VIDEO, picture(0, true)));
+
+    // The source breaks off. Its next session drops one audio PID, which a
+    // later version declares again, and carries video on the other.
+    writer.emit(TrackEvent::Discontinuity);
+    table.apply(pmt(&[VIDEO, AUDIO_2]), &mut writer);
+    let mut later = pmt(&[VIDEO, AUDIO_1]);
+    later.push(h264_track(AUDIO_2));
+    table.apply(later, &mut writer);
+    let mut returned = reader.track::<Aac>(AUDIO_1, Lag::Sequential).unwrap();
+    let mut replaced = reader.track::<H264>(AUDIO_2, Lag::Sequential).unwrap();
+    for frame in [picture(40, false), picture(80, false)] {
+        writer.emit(TrackEvent::frame(VIDEO, frame));
+    }
+    writer.emit(TrackEvent::frame(AUDIO_1, audio(40)));
+    writer.emit(TrackEvent::frame(AUDIO_2, picture(40, true)));
+
+    let mut flags = Vec::new();
+    for _ in 0..3 {
+        flags.push(video.next().await.unwrap().frame.flags);
+    }
+    assert_eq!(
+        flags,
+        [FrameFlags::KEY, FrameFlags::DISCONTINUITY, FrameFlags::NONE],
+        "only the first frame after the break"
+    );
+    // New generations start after the break; they have nothing to splice.
+    assert_eq!(returned.next().await.unwrap().frame.flags, FrameFlags::KEY);
+    assert_eq!(replaced.next().await.unwrap().frame.flags, FrameFlags::KEY);
+}
+
+#[tokio::test]
 async fn a_pid_that_returns_is_a_new_generation() {
     let (mut writer, reader) = broadcast(Config::default());
     let mut changes = reader.tracks();

@@ -64,6 +64,8 @@ pub mod packet;
 pub mod seq;
 pub mod streamid;
 pub mod tsbpd;
+#[cfg(feature = "waveguide")]
+pub mod waveguide;
 
 pub use config::{Config, default_config};
 #[cfg(feature = "runtime")]

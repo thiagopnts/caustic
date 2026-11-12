@@ -1,4 +1,5 @@
-//! Why a track could not be found, selected, or created.
+//! Why a track could not be found, selected, or created, or a session may
+//! not publish.
 
 use lumen::track::TrackId;
 
@@ -25,4 +26,17 @@ pub enum TrackError {
         /// The track's codec.
         found: &'static str,
     },
+}
+
+/// Why a session may not publish a name; see
+/// [`Hub::publish`](crate::Hub::publish).
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PublishError {
+    /// The name has a publisher, and the hub refuses a second one.
+    #[error("broadcast {0:?} already has a publisher")]
+    Taken(String),
+    /// The hub has closed.
+    #[error("the hub is closed")]
+    Closed,
 }

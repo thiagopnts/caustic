@@ -50,6 +50,8 @@ RUST_LOG=info cargo run -p libsrt-rs --example loopback
 
 - `runtime` (default): Tokio networking.
 - `tracing` (opt-in): spans with connection metadata, excluding payloads and secrets.
+- `waveguide` (opt-in): `waveguide::SrtListener` and `waveguide::SrtCaller`,
+  inputs for the waveguide runtime with the same API as surto's.
 - `interop-tests`: enables comparisons and wire tests against surto's Rust runtime.
 
 Diagnostics use `log`; applications configure the logger. The example uses a

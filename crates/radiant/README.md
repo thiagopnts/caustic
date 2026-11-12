@@ -33,6 +33,12 @@ fn fan_out(events: Vec<TrackEvent>) -> Result<(BroadcastWriter, TrackReader<H264
   addition, update, and removal, even ones the catalog coalesced.
 - `select` destructures the catalog into typed readers: tuples, `Option`,
   `Vec`, arrays, and selectors of your own.
+- A `Hub` names broadcasts for the sessions that publish them. A
+  `Publisher` owns nothing that outlives its session: the broadcast and its
+  timeline belong to the hub, so under `Disconnect::Keep` a reconnecting
+  source takes its broadcast back with its readers still connected.
+  `Publish::Reject` and `Publish::Replace` decide who may publish a name
+  already taken, and `Hub::watch` reports broadcasts as they start and end.
 
 ## Features
 

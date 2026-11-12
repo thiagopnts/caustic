@@ -314,6 +314,13 @@ macro_rules! codecs {
                 self.flags().contains(FrameFlags::KEY)
             }
 
+            /// The frame's flags, for codec-agnostic stages that set them.
+            pub fn flags_mut(&mut self) -> &mut FrameFlags {
+                match self {
+                    $( Self::$name(frame) => &mut frame.flags, )+
+                }
+            }
+
             /// The presentation and decode timestamps, for retiming.
             pub fn times_mut(&mut self) -> (&mut Timestamp, &mut Option<Timestamp>) {
                 match self {

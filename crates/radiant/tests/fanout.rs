@@ -240,3 +240,24 @@ async fn readers_wake_on_writes_and_end_on_close() {
     assert!((1..=4).contains(&count), "delivered {count}");
     assert_eq!(end, Some(End::Closed));
 }
+
+#[test]
+fn a_reader_subscribed_before_the_first_frame_reads_from_it() {
+    let (mut writer, reader) = broadcast(Config::default());
+    let audio = writer.create_track::<Aac>(aac_track(AUDIO_1)).unwrap();
+    let mut early: TrackReader<Aac> = reader.track(AUDIO_1, Lag::Sequential).unwrap();
+    // Two groups' worth arrive before the reader first looks.
+    for n in 0..30 {
+        writer.write(&audio, common::audio(n * 21));
+    }
+    let mut late: TrackReader<Aac> = reader.track(AUDIO_1, Lag::Sequential).unwrap();
+    let count = |reader: &mut TrackReader<Aac>| {
+        let mut count = 0;
+        while let Some(Some(_)) = now(reader.next()) {
+            count += 1;
+        }
+        count
+    };
+    assert_eq!(count(&mut early), 30, "from the first frame");
+    assert_eq!(count(&mut late), 6, "from the newest group");
+}
