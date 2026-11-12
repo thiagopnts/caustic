@@ -86,7 +86,7 @@ pub fn is_pes_payload(data: &[u8]) -> bool {
 /// `stream_id` values that, per ISO/IEC 13818-1 §2.4.3.7, carry no optional
 /// PES header (no flags byte, no `PES_header_data_length`, no PTS/DTS): their
 /// bytes after `PES_packet_length` are payload.
-fn has_optional_header(stream_id: u8) -> bool {
+pub(crate) fn has_optional_header(stream_id: u8) -> bool {
     !matches!(
         stream_id,
         0xBC // program_stream_map

@@ -11,6 +11,9 @@ pub const PID_PAT: u16 = 0x0000;
 pub(crate) const TABLE_ID_PAT: u8 = 0x00;
 pub(crate) const TABLE_ID_PMT: u8 = 0x02;
 
+/// The longest `section_length` a PAT or PMT may declare.
+const MAX_SECTION_LENGTH: usize = 1021;
+
 /// The `stream_type` of an elementary stream in a PMT (ISO/IEC 13818-1
 /// Table 2-34, plus common ATSC/private registrations).
 ///
@@ -149,6 +152,88 @@ pub struct ElementaryStream {
     /// DVB subtitle (0x59), teletext (0x56), language (0x0A) and registration
     /// descriptors live here.
     pub descriptors: Bytes,
+}
+
+impl Pat {
+    /// The table as one PSI section, CRC included, as
+    /// [`parse_pat_section`] reads it; `None` when it does not fit in one.
+    pub fn to_section(&self) -> Option<Vec<u8>> {
+        let mut body = Vec::with_capacity(4 * self.programs.len());
+        for program in &self.programs {
+            body.extend_from_slice(&program.program_number.to_be_bytes());
+            body.extend_from_slice(&pid_field(0xE000, program.pmt_pid));
+        }
+        long_section(
+            TABLE_ID_PAT,
+            self.transport_stream_id,
+            (self.version, self.current_next_indicator),
+            &body,
+        )
+    }
+}
+
+impl Pmt {
+    /// The table as one PSI section, CRC included, as
+    /// [`parse_pmt_section`] reads it; `None` when it does not fit in one.
+    pub fn to_section(&self) -> Option<Vec<u8>> {
+        let mut body = Vec::with_capacity(
+            4 + self.program_info.len()
+                + self
+                    .elementary_streams
+                    .iter()
+                    .map(|es| 5 + es.descriptors.len())
+                    .sum::<usize>(),
+        );
+        body.extend_from_slice(&pid_field(0xE000, self.pcr_pid));
+        body.extend_from_slice(&length_field(self.program_info.len())?);
+        body.extend_from_slice(&self.program_info);
+        for es in &self.elementary_streams {
+            body.push(es.stream_type.raw());
+            body.extend_from_slice(&pid_field(0xE000, es.pid));
+            body.extend_from_slice(&length_field(es.descriptors.len())?);
+            body.extend_from_slice(&es.descriptors);
+        }
+        long_section(
+            TABLE_ID_PMT,
+            self.program_number,
+            (self.version, self.current_next_indicator),
+            &body,
+        )
+    }
+}
+
+/// A section with the long syntax: its header, `body`, and the CRC.
+fn long_section(
+    table_id: u8,
+    id: u16,
+    (version, current): (u8, bool),
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let section_length = 5 + body.len() + 4;
+    if section_length > MAX_SECTION_LENGTH {
+        return None;
+    }
+    let mut section = Vec::with_capacity(3 + section_length);
+    section.push(table_id);
+    // section_syntax_indicator, '0', and two reserved bits.
+    section.extend_from_slice(&(0xB000 | section_length as u16).to_be_bytes());
+    section.extend_from_slice(&id.to_be_bytes());
+    section.push(0xC0 | ((version & 0x1F) << 1) | u8::from(current));
+    section.extend_from_slice(&[0, 0]); // section_number, last_section_number
+    section.extend_from_slice(body);
+    let crc = crc::compute(&section);
+    section.extend_from_slice(&crc.to_be_bytes());
+    Some(section)
+}
+
+/// A 13-bit PID under `reserved` bits.
+fn pid_field(reserved: u16, pid: u16) -> [u8; 2] {
+    (reserved | (pid & 0x1FFF)).to_be_bytes()
+}
+
+/// A 10-bit descriptor loop length under reserved bits; `None` past 1023.
+fn length_field(length: usize) -> Option<[u8; 2]> {
+    (length < 1 << 10).then(|| (0xF000 | length as u16).to_be_bytes())
 }
 
 /// Parses a complete PAT section (table_id `0x00`), including CRC verification.
@@ -420,6 +505,108 @@ mod tests {
         assert_eq!(es.stream_type, StreamType::PesPrivateData);
         assert_eq!(es.pid, 0x123);
         assert_eq!(&es.descriptors[..], &desc);
+    }
+
+    #[test]
+    fn tables_encode_to_the_sections_they_parse_from() {
+        let pat = Pat {
+            transport_stream_id: 7,
+            version: 3,
+            current_next_indicator: true,
+            programs: vec![
+                PatProgram {
+                    program_number: 1,
+                    pmt_pid: 0x1000,
+                },
+                PatProgram {
+                    program_number: 2,
+                    pmt_pid: 0x1001,
+                },
+            ],
+        };
+        let section = pat.to_section().unwrap();
+        assert_eq!(parse_pat_section(Bytes::from(section)).unwrap(), pat);
+        assert_eq!(
+            Pat {
+                version: 0,
+                transport_stream_id: 1,
+                programs: vec![PatProgram {
+                    program_number: 1,
+                    pmt_pid: 0x1000
+                }],
+                ..pat
+            }
+            .to_section()
+            .unwrap(),
+            build_pat(1, &[(1, 0x1000)])
+        );
+
+        let pmt = Pmt {
+            program_number: 1,
+            pcr_pid: 0x100,
+            version: 31,
+            current_next_indicator: true,
+            program_info: Bytes::from_static(&[0x05, 0x04, b'C', b'U', b'E', b'I']),
+            elementary_streams: vec![
+                ElementaryStream {
+                    stream_type: StreamType::H264,
+                    pid: 0x100,
+                    descriptors: Bytes::new(),
+                },
+                ElementaryStream {
+                    stream_type: StreamType::AdtsAac,
+                    pid: 0x101,
+                    descriptors: Bytes::from_static(&[0x0A, 0x04, b'e', b'n', b'g', 0]),
+                },
+            ],
+        };
+        let section = pmt.to_section().unwrap();
+        assert_eq!(parse_pmt_section(Bytes::from(section)).unwrap(), pmt);
+        let plain = Pmt {
+            version: 0,
+            program_info: Bytes::new(),
+            elementary_streams: vec![
+                ElementaryStream {
+                    stream_type: StreamType::H264,
+                    pid: 481,
+                    descriptors: Bytes::new(),
+                },
+                ElementaryStream {
+                    stream_type: StreamType::AdtsAac,
+                    pid: 494,
+                    descriptors: Bytes::new(),
+                },
+            ],
+            pcr_pid: 481,
+            ..pmt
+        };
+        assert_eq!(
+            plain.to_section().unwrap(),
+            build_pmt(1, 481, &[(0x1B, 481), (0x0F, 494)])
+        );
+    }
+
+    #[test]
+    fn tables_too_long_for_a_section_do_not_encode() {
+        let stream = ElementaryStream {
+            stream_type: StreamType::PesPrivateData,
+            pid: 0x200,
+            descriptors: Bytes::from(vec![0u8; 250]),
+        };
+        let pmt = Pmt {
+            program_number: 1,
+            pcr_pid: 0x1FFF,
+            version: 0,
+            current_next_indicator: true,
+            program_info: Bytes::new(),
+            elementary_streams: vec![stream; 4],
+        };
+        assert_eq!(pmt.to_section(), None);
+        let pmt = Pmt {
+            elementary_streams: pmt.elementary_streams[..3].to_vec(),
+            ..pmt
+        };
+        assert!(pmt.to_section().is_some());
     }
 
     #[test]

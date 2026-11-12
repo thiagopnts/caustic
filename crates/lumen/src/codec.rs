@@ -302,6 +302,16 @@ macro_rules! codecs {
                 }
             }
 
+            /// The configuration the frame carries, as track parameters.
+            pub fn config_params(&self) -> Option<CodecParams> {
+                match self {
+                    $( Self::$name(frame) => frame
+                        .config
+                        .as_ref()
+                        .map(|config| CodecParams::$name(Some((**config).clone()))), )+
+                }
+            }
+
             /// The frame's flags.
             pub fn flags(&self) -> FrameFlags {
                 match self {

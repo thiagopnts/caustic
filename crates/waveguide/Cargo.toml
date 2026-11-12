@@ -1,6 +1,6 @@
 [package]
 name = "waveguide"
-description = "The caustic runtime: inputs that publish into a hub of broadcasts, each on a reactor of its own, under a supervisor with ordered shutdown."
+description = "The caustic runtime: inputs that publish into a hub of broadcasts, each on a reactor of its own, outputs that write them out, and a supervisor with ordered shutdown."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

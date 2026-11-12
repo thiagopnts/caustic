@@ -26,9 +26,11 @@ For a complete caller and listener, run `cargo run -p surto --example loopback`.
 
 - `runtime` (default): async connections, listeners, servers, and socket groups.
 - `tracing` (opt-in): structured spans around protocol and I/O hot paths.
-- `waveguide` (opt-in): `waveguide::SrtListener` and `waveguide::SrtCaller`,
-  inputs for the waveguide runtime: callers that publish into a hub, and
-  pulls from a remote listener.
+- `waveguide` (opt-in): `waveguide::SrtListener` and `waveguide::SrtCaller`
+  for the waveguide runtime: a listener whose callers publish into a hub or
+  receive its broadcasts, and a caller that pulls from a remote listener or
+  pushes to one. Outgoing messages carry whole transport packets, seven to a
+  message by default.
 - `io-uring-bench`: enables the Linux io_uring benchmark example.
 
 Use `default-features = false` for the protocol core without Tokio.

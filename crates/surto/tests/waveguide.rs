@@ -1,15 +1,17 @@
 //! SRT through the waveguide runtime over loopback: a caller publishes the
-//! clip into a hub through the listener, and a pull input dials a remote
-//! listener for it.
+//! clip into a hub through the listener, a pull input dials a remote
+//! listener for it, a server hands it to a caller that asks, and a push
+//! sends it to a remote listener.
 
 #![cfg(feature = "waveguide")]
 
 use std::time::Duration;
 
-use bdtss::framing::TsDemux;
+use bdtss::framing::{TsDemux, TsMux};
 use bytes::Bytes;
 use lumen::codec::{Aac, Codec, H264};
-use lumen::track::TrackId;
+use lumen::stage::Stage;
+use lumen::track::{TrackEvent, TrackId};
 use radiant::{Hub, HubConfig, Lag, Publisher, TrackReader};
 use surto::config::TransType;
 use surto::waveguide::{SrtCaller, SrtListener};
@@ -149,6 +151,139 @@ async fn pulls_dial_a_remote_listener() {
     server.await.unwrap();
 
     // The remote is gone; the pull keeps dialing until shutdown.
+    shutdown.trigger();
+    running.await.unwrap().unwrap();
+}
+
+/// The frames of each track a transport stream demuxes to: video, then
+/// audio.
+fn demuxed(ts: &[u8]) -> (usize, usize) {
+    let mut demux = TsDemux::new();
+    let mut events = Vec::new();
+    demux.push(Bytes::copy_from_slice(ts), &mut events);
+    demux.flush(&mut events);
+    let count = |track| {
+        events
+            .iter()
+            .filter(|event| matches!(event, TrackEvent::Frame(id, _) if *id == track))
+            .count()
+    };
+    (count(VIDEO), count(AUDIO))
+}
+
+/// Reads a connection until its peer closes it. File mode reads a byte
+/// stream, so only the whole is made of whole packets.
+async fn receive(conn: surto::Conn) -> Vec<u8> {
+    let mut received = Vec::new();
+    while let Some(message) = conn.read().await {
+        received.extend_from_slice(&message);
+    }
+    assert_eq!(received.len() % 188, 0, "whole packets");
+    received
+}
+
+/// Publishes the clip's tables as `live/cam1` through the listener at
+/// `address`, and waits for its broadcast.
+async fn publish_tables(address: std::net::SocketAddr, hub: &Hub) -> surto::Conn {
+    let mut config = config();
+    config.stream_id = "#!::r=live/cam1,m=publish".into();
+    let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let caller = dial(local, address, &config).await.unwrap();
+    caller.write(&clip()[..TABLES]).await.unwrap();
+    until("the clip's tracks", || listed(hub, "live/cam1") == 3).await;
+    caller
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listeners_serve_broadcasts_to_callers() {
+    let ingest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let serve = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (ingest_address, serve_address) =
+        (ingest.local_addr().unwrap(), serve.local_addr().unwrap());
+    let hub = Hub::new(HubConfig::default());
+    let shutdown = Shutdown::new();
+    let mut runtime = Supervisor::new(shutdown.clone());
+    let listener = SrtListener::from_std(ingest, config());
+    runtime.ingest(listener, route::stream_id("live/"), chain, &hub);
+    let server = SrtListener::from_std(serve, config());
+    runtime.serve(server, route::stream_id("live/"), TsMux::new, &hub);
+    let running = tokio::spawn(runtime.run());
+
+    let publisher = publish_tables(ingest_address, &hub).await;
+    let mut request = config();
+    request.stream_id = "#!::r=live/cam1,m=request".into();
+    let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let viewer = dial(local, serve_address, &request).await.unwrap();
+    let received = tokio::spawn(receive(viewer));
+    // The viewer receives the broadcast from its newest groups: the clip's
+    // one GOP whole, and audio from the group it joined.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for chunk in clip()[TABLES..].chunks(1316) {
+        publisher.write(chunk).await.unwrap();
+    }
+    // The broadcast ends with its publisher, and so does the viewer's
+    // session.
+    publisher.close().await;
+    let received = tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the server to close the viewer")
+        .unwrap();
+    let (video, audio) = demuxed(&received);
+    assert_eq!(video, 16);
+    assert!(audio > 0);
+
+    shutdown.trigger();
+    running.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_reach_a_remote_listener() {
+    let mut remote =
+        Listener::bind(UdpSocket::bind("127.0.0.1:0").await.unwrap(), config()).unwrap();
+    let remote_address = remote.local_addr();
+    let ingest = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ingest_address = ingest.local_addr().unwrap();
+    let hub = Hub::new(HubConfig::default());
+    let shutdown = Shutdown::new();
+    let mut runtime = Supervisor::new(shutdown.clone());
+    runtime.ingest(
+        SrtListener::from_std(ingest, config()),
+        route::stream_id("live/"),
+        chain,
+        &hub,
+    );
+    let mut push = config();
+    push.stream_id = "#!::r=cam1,m=publish".into();
+    let backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(50),
+    };
+    runtime.push(
+        "live/cam1",
+        SrtCaller::new(remote_address, push),
+        backoff,
+        TsMux::new,
+        &hub,
+    );
+    let running = tokio::spawn(runtime.run());
+
+    let publisher = publish_tables(ingest_address, &hub).await;
+    let pushed = remote.accept().await.expect("the push's call");
+    assert_eq!(pushed.stream_id(), "#!::r=cam1,m=publish");
+    let received = tokio::spawn(receive(pushed));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for chunk in clip()[TABLES..].chunks(1316) {
+        publisher.write(chunk).await.unwrap();
+    }
+    publisher.close().await;
+    let received = tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the push to end with its broadcast")
+        .unwrap();
+    let (video, audio) = demuxed(&received);
+    assert_eq!(video, 16);
+    assert!(audio > 0);
+
     shutdown.trigger();
     running.await.unwrap().unwrap();
 }

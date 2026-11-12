@@ -1,4 +1,5 @@
-//! A small, allocation-conscious **MPEG-TS (transport stream) demuxer**.
+//! A small, allocation-conscious **MPEG-TS (transport stream) demuxer**,
+//! with the pieces of a muxer.
 //!
 //! `bdtss` turns a byte stream of 188-byte transport packets into parsed units:
 //! the Program Association Table (PAT), Program Map Tables (PMT), private
@@ -89,11 +90,19 @@
 //! [`parse_pat_section`], and [`parse_pmt_section`] each parse one unit and
 //! return a [`ParseError`] on malformed input. None of them ever panic.
 //!
+//! # Writing transport packets
+//!
+//! [`Pat::to_section`] and [`Pmt::to_section`] encode tables, and a
+//! [`Packetizer`] cuts sections and PES packets into transport packets,
+//! with a continuity counter per PID and adaptation fields for the PCR,
+//! random access points, and stuffing.
+//!
 //! # Crate features
 //!
 //! - `lumen` — the `framing` module: `framing::TsDemux`, the stage from
 //!   transport stream bytes to the track events of one program, with cleave's
-//!   parsers per stream. Off by default.
+//!   parsers per stream, and `framing::TsMux`, the stage back. Off by
+//!   default.
 //! - `serde` — derive `serde::Serialize` / `serde::Deserialize` for all public
 //!   data types. Off by default.
 //! - `tracing` — instrument parsing and reassembly with metadata-only spans.
@@ -109,6 +118,7 @@ mod demuxer;
 mod error;
 #[cfg(feature = "lumen")]
 pub mod framing;
+mod mux;
 mod packet;
 mod pes;
 mod psi;
@@ -119,7 +129,10 @@ pub use demuxer::{
     detect_packet_size,
 };
 pub use error::ParseError;
-pub use packet::{Packet, PacketHeader, SYNC_BYTE, TS_PACKET_SIZE, parse_packet};
+pub use mux::{AdaptationField, Packetizer, Pcr, PesHeader};
+pub use packet::{
+    NULL_PID, Packet, PacketHeader, SYNC_BYTE, TS_PACKET_SIZE, parse_packet,
+};
 pub use pes::{Pes, Timestamp, is_pes_payload, parse_pes};
 pub use psi::{
     ElementaryStream, PID_PAT, Pat, PatProgram, Pmt, StreamType, parse_pat_section,
@@ -127,4 +140,4 @@ pub use psi::{
 };
 pub use push::PushDemuxer;
 
-pub use bytes::Bytes;
+pub use bytes::{Bytes, BytesMut};

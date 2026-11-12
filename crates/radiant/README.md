@@ -27,10 +27,19 @@ fn fan_out(events: Vec<TrackEvent>) -> Result<(BroadcastWriter, TrackReader<H264
   late joiner starts at the newest group, and no reader ever receives a group
   with a hole.
 - `Lag::Live` keeps latency bounded; `Lag::Sequential` drains everything
-  retained.
+  retained. `Lag::Lossless` never skips: its track keeps what the reader has
+  not read, and `BroadcastWriter::ready` waits for it, so a source that
+  waits before each read, as a file does, never outruns it.
 - Tracks change only through `TrackEvent`s; nothing times out. Outputs follow
   the catalog through `BroadcastReader::tracks`, which reports every
-  addition, update, and removal, even ones the catalog coalesced.
+  addition, update, and removal, even ones the catalog coalesced. A
+  configuration a frame carries, such as the first parameter sets,
+  describes its track from then on.
+- `BroadcastReader::interleave` merges every track into one stream of track
+  events in decode order, following the catalog: what a muxer such as a TS
+  output consumes. A track with nothing to deliver, as a PID a PMT declares
+  can be, holds the others back only until they are `max_delay` ahead of it
+  in media time.
 - `select` destructures the catalog into typed readers: tuples, `Option`,
   `Vec`, arrays, and selectors of your own.
 - A `Hub` names broadcasts for the sessions that publish them. A
@@ -39,6 +48,8 @@ fn fan_out(events: Vec<TrackEvent>) -> Result<(BroadcastWriter, TrackReader<H264
   source takes its broadcast back with its readers still connected.
   `Publish::Reject` and `Publish::Replace` decide who may publish a name
   already taken, and `Hub::watch` reports broadcasts as they start and end.
+  `Hub::subscribe` opens a broadcast before its first publisher, so a
+  lossless output can hold it from its first frame.
 
 ## Features
 

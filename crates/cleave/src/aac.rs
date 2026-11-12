@@ -96,6 +96,69 @@ impl AdtsHeader {
     pub fn codec_string(&self) -> String {
         format!("mp4a.40.{}", self.object_type)
     }
+
+    /// The header of a one-block frame that `audio_specific_config`
+    /// describes, for writing ADTS; set `frame_len` for each frame.
+    ///
+    /// HE-AAC signalled explicitly (object type 5 or 29) is written as its
+    /// AAC core, which ADTS signals implicitly. `None` when ADTS cannot
+    /// carry the stream: a core object type above 4, an explicit sample
+    /// rate, or a channel configuration defined in the stream.
+    pub fn from_audio_specific_config(config: &[u8]) -> Option<Self> {
+        let mut bits = crate::bits::BitReader::new(config);
+        let mut object_type = bits.read_bits(5)? as u8;
+        let sample_rate_index = bits.read_bits(4)? as u8;
+        let channel_config = bits.read_bits(4)? as u8;
+        if matches!(object_type, 5 | 29) {
+            // The extension's sample rate, then the core's object type.
+            if bits.read_bits(4)? == 0x0F {
+                bits.skip_bits(24)?;
+            }
+            object_type = bits.read_bits(5)? as u8;
+        }
+        let sample_rate = SAMPLE_RATES[usize::from(sample_rate_index)];
+        let channels = *CHANNEL_COUNTS.get(usize::from(channel_config))?;
+        if !(1..=4).contains(&object_type) || sample_rate == 0 || channels == 0 {
+            return None;
+        }
+        Some(Self {
+            object_type,
+            sample_rate_index,
+            sample_rate,
+            channel_config,
+            channels,
+            frame_len: Self::MIN_LEN,
+            header_size: Self::MIN_LEN,
+            samples: 1024,
+        })
+    }
+
+    /// The 7-byte header, without a CRC, for a frame of `frame_len` bytes,
+    /// header included. `None` when a field does not fit ADTS: an object
+    /// type outside 1 to 4, a channel configuration above 7, a frame
+    /// shorter than its header or longer than 8191 bytes, or a sample
+    /// count that is not one to four blocks of 1024.
+    pub fn encode(&self) -> Option<[u8; 7]> {
+        let profile = self.object_type.checked_sub(1).filter(|&p| p < 4)?;
+        let blocks = (self.samples / 1024).checked_sub(1).filter(|&b| b < 4)?;
+        let length = self.frame_len;
+        if self.channel_config > 7
+            || self.sample_rate_index > 12
+            || !self.samples.is_multiple_of(1024)
+            || !(Self::MIN_LEN..1 << 13).contains(&length)
+        {
+            return None;
+        }
+        Some([
+            0xFF,
+            0xF1, // MPEG-4, layer 0, no CRC
+            (profile << 6) | (self.sample_rate_index << 2) | (self.channel_config >> 2),
+            ((self.channel_config & 0x03) << 6) | (length >> 11) as u8,
+            (length >> 3) as u8,
+            ((length << 5) as u8) | 0x1F, // buffer fullness: variable
+            0xFC | blocks as u8,
+        ])
+    }
 }
 
 /// Whether `data` starts with the 12-bit ADTS sync word.
@@ -284,5 +347,56 @@ pub(crate) mod tests {
         let mut buf = adts(3, 2, &[0xAA]);
         buf[6] = 0xFC | 0x01; // two raw data blocks
         assert_eq!(frames(&buf)[0].header.samples, 2048);
+    }
+
+    #[test]
+    fn headers_encode_from_their_audio_specific_config() {
+        let fixture = include_bytes!("../testdata/aac_44100.adts");
+        let parsed: Vec<_> = adts_frames(fixture).collect();
+        assert!(!parsed.is_empty());
+        for frame in &parsed {
+            let header = frame.header;
+            let mut written =
+                AdtsHeader::from_audio_specific_config(&header.audio_specific_config())
+                    .unwrap();
+            written.frame_len = header.frame_len;
+            let bytes = written.encode().unwrap();
+            assert_eq!(AdtsHeader::parse(&bytes), Some(header));
+        }
+        let stereo = AdtsHeader::parse(&adts(3, 2, &[0xAA, 0xBB])).unwrap();
+        let mut rebuilt = AdtsHeader::from_audio_specific_config(&[0x11, 0x90]).unwrap();
+        rebuilt.frame_len = 9;
+        assert_eq!(rebuilt.encode().unwrap(), adts(3, 2, &[0xAA, 0xBB])[..7]);
+        assert_eq!(
+            rebuilt.encode().map(|h| AdtsHeader::parse(&h)),
+            Some(Some(stereo))
+        );
+    }
+
+    #[test]
+    fn explicit_he_aac_is_written_as_its_core() {
+        // HE-AAC v1 (5) at 24 kHz core (index 6), stereo, 48 kHz extension
+        // (index 3), core AAC-LC (2).
+        let config = [0x2B, 0x11, 0x88, 0x00];
+        let header = AdtsHeader::from_audio_specific_config(&config).unwrap();
+        assert_eq!((header.object_type, header.sample_rate), (2, 24_000));
+        assert_eq!(header.channels, 2);
+    }
+
+    #[test]
+    fn configurations_adts_cannot_carry_are_refused() {
+        // AAC-LD (23), an explicit sample rate, and a PCE layout.
+        assert_eq!(AdtsHeader::from_audio_specific_config(&[0xB9, 0x90]), None);
+        assert_eq!(
+            AdtsHeader::from_audio_specific_config(&[0x17, 0x80, 0x00, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(AdtsHeader::from_audio_specific_config(&[0x11, 0x80]), None);
+        assert_eq!(AdtsHeader::from_audio_specific_config(&[0x11]), None);
+        let mut header = AdtsHeader::from_audio_specific_config(&[0x11, 0x90]).unwrap();
+        header.frame_len = 1 << 13;
+        assert_eq!(header.encode(), None, "too long for 13 bits");
+        header.frame_len = 6;
+        assert_eq!(header.encode(), None, "shorter than the header");
     }
 }

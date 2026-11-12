@@ -4,8 +4,9 @@ use std::io;
 
 use radiant::PublishError;
 
-/// Why [`Supervisor::run`](crate::Supervisor::run) failed. An input that
-/// fails shuts the runtime down, and `run` returns the first failure.
+/// Why [`Supervisor::run`](crate::Supervisor::run) failed. An input or
+/// output that fails shuts the runtime down, and `run` returns the first
+/// failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunError {
@@ -37,11 +38,21 @@ pub enum RunError {
         #[source]
         source: PublishError,
     },
-    /// An input's reactor panicked.
-    #[error("input {input} panicked")]
+    /// An output failed, such as a file that could not be written or a
+    /// listener whose socket closed.
+    #[error("output {output} failed: {source}")]
+    Output {
+        /// The output.
+        output: String,
+        /// The I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// An input's reactor, or an output's task, panicked.
+    #[error("{task} panicked")]
     Panicked {
-        /// The input.
-        input: String,
+        /// The input or output, such as `input read files/clip`.
+        task: String,
     },
 }
 

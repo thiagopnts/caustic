@@ -1,5 +1,5 @@
 //! What a runtime reads: inputs, and the listeners and dialers that open
-//! them.
+//! sessions, which are inputs or outputs.
 
 use std::future::Future;
 use std::io;
@@ -33,31 +33,35 @@ pub struct SessionInfo {
 
 /// A session a [`Listener`] accepted.
 #[derive(Debug)]
-pub struct Incoming<I> {
+pub struct Incoming<S> {
     /// What the session says about itself.
     pub info: SessionInfo,
-    /// Its bytes.
-    pub input: I,
+    /// The session: an [`Input`] to ingest, or an [`Output`](crate::Output)
+    /// to serve.
+    pub session: S,
 }
 
-/// Accepts sessions, such as the publishers that call an SRT listener.
+/// Accepts sessions, such as the publishers that call an SRT listener, or
+/// the subscribers that call one serving outputs.
 pub trait Listener: Send + 'static {
-    /// What a session reads.
-    type Input: Input;
+    /// What a session is: an [`Input`] for `Supervisor::ingest`, an
+    /// [`Output`](crate::Output) for `Supervisor::serve`, or both.
+    type Session: Send + 'static;
 
     /// The next session. An error ends the listener; failures that do not,
     /// such as a failed handshake, are the listener's to log and retry.
     fn accept(
         &mut self,
-    ) -> impl Future<Output = io::Result<Incoming<Self::Input>>> + Send;
+    ) -> impl Future<Output = io::Result<Incoming<Self::Session>>> + Send;
 }
 
 /// Opens sessions on demand, such as an SRT caller pulling from a remote
-/// listener.
+/// listener, or pushing to one.
 pub trait Dialer: Send + 'static {
-    /// What a session reads.
-    type Input: Input;
+    /// What a session is: an [`Input`] for `Supervisor::pull`, an
+    /// [`Output`](crate::Output) for `Supervisor::push`, or both.
+    type Session: Send + 'static;
 
     /// A new session.
-    fn dial(&mut self) -> impl Future<Output = io::Result<Self::Input>> + Send;
+    fn dial(&mut self) -> impl Future<Output = io::Result<Self::Session>> + Send;
 }

@@ -10,13 +10,17 @@
 //! - **Readers see whole groups.** A late joiner starts at the newest group,
 //!   a decodable point, and a reader never receives a group with a hole.
 //! - **Lag is the reader's choice.** [`Lag::Live`] keeps latency bounded;
-//!   [`Lag::Sequential`] drains everything retained.
+//!   [`Lag::Sequential`] drains everything retained; [`Lag::Lossless`]
+//!   holds what it has not read, and [`BroadcastWriter::ready`] holds back
+//!   sources that wait for it.
 //! - **Tracks change only through events.** A source's
 //!   [`TrackEvent`](lumen::track::TrackEvent)s add, update, and remove
 //!   tracks; nothing times out. Outputs follow the changes through
 //!   [`BroadcastReader::tracks`].
 //! - **Selection is typed.** [`BroadcastReader::select`] destructures the
 //!   catalog into typed readers, checked once.
+//! - **Muxers read one stream.** [`BroadcastReader::interleave`] merges the
+//!   tracks into track events in decode order, following the catalog.
 //!
 //! ```
 //! use bytes::Bytes;
@@ -58,6 +62,7 @@ mod broadcast;
 mod catalog;
 mod error;
 mod hub;
+mod interleave;
 mod select;
 mod track;
 
@@ -67,6 +72,7 @@ pub use broadcast::{BroadcastReader, BroadcastWriter, Config, TrackHandle, broad
 pub use catalog::{Catalog, CatalogEntry, TrackChange, Tracks};
 pub use error::{PublishError, TrackError};
 pub use hub::{Disconnect, Hub, HubConfig, HubEvent, HubEvents, Publish, Publisher};
+pub use interleave::Interleave;
 pub use select::{Select, Selection};
 pub use track::{Delivery, End, Lag, TrackReader};
 

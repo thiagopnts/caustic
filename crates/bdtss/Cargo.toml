@@ -1,11 +1,11 @@
 [package]
 name = "bdtss"
-description = "MPEG-TS (transport stream) demuxer: PAT/PMT discovery and PES reassembly with PTS/DTS extraction."
+description = "MPEG-TS (transport stream) demuxer and muxer: PAT/PMT discovery, PES reassembly with PTS/DTS extraction, and packetization."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-keywords = ["mpeg-ts", "transport-stream", "demuxer", "pes", "mpegts"]
+keywords = ["mpeg-ts", "transport-stream", "demuxer", "muxer", "mpegts"]
 categories = ["multimedia::video", "parser-implementations"]
 readme = "README.md"
 

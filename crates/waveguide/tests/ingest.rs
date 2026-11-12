@@ -35,7 +35,7 @@ fn hub(publish: Publish, disconnect: Disconnect) -> Hub {
 /// Opens a session for `stream_id`, sends the clip's tables, and waits for
 /// its broadcast to list their tracks.
 async fn publish_tables(
-    callers: &Callers,
+    callers: &Callers<Feed>,
     hub: &Hub,
     stream_id: &str,
     name: &str,

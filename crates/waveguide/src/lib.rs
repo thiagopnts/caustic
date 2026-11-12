@@ -1,5 +1,5 @@
-//! The caustic runtime: inputs that publish broadcasts into a hub, under a
-//! supervisor that shuts them down in order.
+//! The caustic runtime: inputs that publish broadcasts into a hub, outputs
+//! that write them out, and a supervisor that shuts them down in order.
 //!
 //! An input is a [`Listener`] whose sessions callers open, such as an SRT
 //! listener; a [`Dialer`] that opens its own, such as an SRT caller pulling
@@ -44,13 +44,47 @@
 //! # }
 //! ```
 //!
+//! An output mirrors an input: a [`Listener`] whose callers receive the
+//! broadcasts they ask for, a [`Dialer`] that pushes one to a remote
+//! server, or a single [`Output`], such as a file. Each output session
+//! reads its broadcast through an interleave, in decode order, and writes it
+//! through a mux of its own, typically a TS mux. A file job copies one file
+//! into another, frame for frame, however little the broadcast retains:
+//!
+//! ```
+//! use bdtss::framing::{TsDemux, TsMux};
+//! use radiant::{Hub, HubConfig};
+//! use waveguide::{FileInput, FileOutput, Shutdown, Supervisor};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let hub = Hub::new(HubConfig::default());
+//! let mut runtime = Supervisor::new(Shutdown::new());
+//! let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/../bdtss/testdata/bbb_clip.ts");
+//! # let dir = std::env::temp_dir().join(format!("waveguide-doc-{}", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! # let copy = dir.join("copy.ts");
+//! runtime.read(
+//!     "job",
+//!     FileInput::new(clip),
+//!     |publisher| TsDemux::new().continuing(publisher.tracks()),
+//!     &hub,
+//! );
+//! runtime.write("job", FileOutput::create(&copy), TsMux::new, &hub);
+//! // The input ends, so does its broadcast, and the output writes it out.
+//! tokio::runtime::Runtime::new()?.block_on(runtime.run())?;
+//! assert!(std::fs::metadata(&copy)?.len() > 0);
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! SRT listeners and callers come from `surto` and `libsrt-rs`, behind their
 //! `waveguide` features.
 //!
 //! # Features
 //!
-//! - `tracing`: spans around accept loops, pulls, and sessions, with the
-//!   broadcast name.
+//! - `tracing`: spans around accept loops, pulls, pushes, and sessions,
+//!   with the broadcast name.
 //!
 //! Diagnostics use `log`; applications configure the logger.
 
@@ -59,12 +93,14 @@
 mod error;
 mod file;
 mod input;
+mod output;
 pub mod route;
 mod shutdown;
 mod supervisor;
 
 pub use error::RunError;
-pub use file::FileInput;
+pub use file::{FileInput, FileOutput};
 pub use input::{Dialer, Incoming, Input, Listener, SessionInfo};
+pub use output::Output;
 pub use shutdown::Shutdown;
 pub use supervisor::{Backoff, Supervisor};

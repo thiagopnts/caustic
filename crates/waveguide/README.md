@@ -1,15 +1,16 @@
 # waveguide
 
 The caustic runtime: inputs that publish broadcasts into a hub, each on a
-reactor of its own, under a supervisor that shuts them down in order.
+reactor of its own, outputs that write them out, and a supervisor that
+shuts them down in order.
 
 ## Usage
 
 ```rust
-use bdtss::framing::TsDemux;
+use bdtss::framing::{TsDemux, TsMux};
 use radiant::{Disconnect, Hub, HubConfig, Publish, Publisher};
 use surto::waveguide::{SrtCaller, SrtListener};
-use waveguide::{Backoff, FileInput, Shutdown, Supervisor, route};
+use waveguide::{Backoff, FileInput, FileOutput, Shutdown, Supervisor, route};
 
 async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
     // An encoder that reconnects takes its broadcast back, readers and all.
@@ -40,7 +41,27 @@ async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
         &hub,
     );
     runtime.read("files/clip", FileInput::new("clip.ts"), demux, &hub);
-    // Runs until `shutdown` is triggered, or an input fails.
+
+    // Players ask for broadcasts by stream id: `#!::r=live/cam1,m=request`.
+    runtime.serve(
+        SrtListener::bind("[::]:7000".parse()?, surto::default_config()),
+        route::stream_id("live/"),
+        TsMux::new,
+        &hub,
+    );
+    // `live/cam1` goes on to a remote listener whenever it is live...
+    let mut publish = surto::default_config();
+    publish.stream_id = "#!::r=cam1,m=publish".into();
+    runtime.push(
+        "live/cam1",
+        SrtCaller::new("192.0.2.9:6000".parse()?, publish),
+        Backoff::default(),
+        TsMux::new,
+        &hub,
+    );
+    // ...and is recorded, every frame of it.
+    runtime.write("live/cam1", FileOutput::create("cam1.ts"), TsMux::new, &hub);
+    // Runs until `shutdown` is triggered, or an input or output fails.
     runtime.run().await?;
     Ok(())
 }
@@ -51,38 +72,54 @@ async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
   `Backoff` (`pull`), and a single `Input`, such as a file (`read`). SRT
   listeners and callers come from the `waveguide` features of `surto` and
   `libsrt-rs`, whose APIs match.
+- Outputs mirror them: a `Listener` whose callers receive the broadcasts
+  they ask for (`serve`), a `Dialer` that pushes a broadcast whenever it is
+  live and dials again after a `Backoff` (`push`), and a single `Output`,
+  such as a file (`write`). An SRT connection is both an input and an
+  output.
 - Each input runs on a reactor of its own: a thread with a single-threaded
   Tokio runtime, where its sockets, its sessions, and their chains share a
-  core, with no wakeups across threads per packet.
+  core, with no wakeups across threads per packet. Outputs run on the
+  runtime that runs `run`.
 - A session's bytes go through a chain built for that session, and the
   track events that come out go to its `Publisher`, which rebases them onto
   its broadcast's timeline. `TsDemux::continuing` matches the session's
   first PMT against the tracks the broadcast already lists, so a reconnect
   keeps their readers.
+- An output session reads its broadcast through an interleave, in decode
+  order, and writes it through a mux of its own, such as `TsMux`. Served
+  and pushed sessions read live, from the newest groups. A `write` reads
+  losslessly: it holds its broadcast from the first frame, and a `read`
+  input waits for it before each read, so a file written from a file is a
+  copy, frame for frame. Behind a live input, which never waits, a slow
+  file holds an ever longer backlog.
 - The hub's policies decide who publishes. `Publish::Reject` refuses a
   second publisher for a name and `Publish::Replace` hands the name to the
   newest; `Disconnect::End` ends a broadcast with its session and
   `Disconnect::Keep` holds it for the next one. A session that takes a
   broadcast over continues its timeline, and each track's first frame after
   the takeover is flagged `DISCONTINUITY`.
-- Failures stay where they happen: a session that no route or policy
-  accepts is closed, a panicking session ends only itself, and a pull dials
-  again. An input that fails, such as a listener whose socket closes or a
-  file that is missing, shuts the runtime down, and `run` returns its error.
+- Failures stay where they happen: a session that no route, policy, or live
+  broadcast accepts is closed, a panicking session ends only itself, and a
+  pull or push dials again. An input or output that fails, such as a
+  listener whose socket closes, a file that is missing, or one that cannot
+  be written, shuts the runtime down, and `run` returns its error.
 - `Shutdown::trigger`, from a signal handler say, stops the runtime:
-  listeners stop accepting and pulls stop dialing, sessions flush their
-  chains and close their inputs, and then the hubs close, ending every
-  broadcast. A runtime whose inputs all end by themselves, as files do,
-  leaves its hubs open.
-- Files are read as fast as the disk allows; nothing paces them to their
-  clock yet.
+  listeners stop accepting and pulls and pushes stop dialing, sessions flush
+  their chains and close their inputs, and then the hubs close, ending
+  every broadcast; outputs write out what their broadcasts hold and close.
+  A runtime whose inputs and outputs all end by themselves, as a file job's
+  do, leaves its hubs open. A `write` of a broadcast kept under
+  `Disconnect::Keep` ends only with the hub.
+- Files are read as fast as the disk allows, and as their lossless outputs
+  take them; nothing paces them to their clock yet.
 
 ## Features
 
 All features are opt-in:
 
-- `tracing`: spans around accept loops, pulls, and sessions, with the
-  broadcast name.
+- `tracing`: spans around accept loops, pulls, pushes, and sessions,
+  with the broadcast name.
 
 Diagnostics use `log`; applications configure the logger.
 

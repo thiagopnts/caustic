@@ -4,19 +4,23 @@ use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::discriminant;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 use lumen::codec::{AnyFrame, Codec, FrameVisitor, Kind, ParamsVisitor};
 use lumen::frame::{Frame, FrameFlags};
 use lumen::stage::Emit;
 use lumen::track::{TrackEvent, TrackId, TrackInfo};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::catalog::{Catalog, CatalogEntry, Tracks};
 use crate::error::TrackError;
+use crate::interleave::Interleave;
 use crate::lock;
 use crate::select::{Select, Selection};
-use crate::track::{End, ErasedTrack, Grouping, Lag, Ring, TrackReader};
+use crate::track::{
+    End, ErasedReader, ErasedTrack, Grouping, Lag, Ring, TrackReader, new_hold,
+};
 
 /// Retention and grouping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,7 +51,9 @@ impl Default for Config {
 pub fn broadcast(config: Config) -> (BroadcastWriter, BroadcastReader) {
     let shared = Arc::new(Shared {
         catalog: watch::Sender::new(Arc::new(Catalog::default())),
-        published: Mutex::new(Vec::new()),
+        registry: Mutex::new(Registry::default()),
+        changed: Notify::new(),
+        drained: Arc::new(Notify::new()),
     });
     let writer = BroadcastWriter {
         shared: shared.clone(),
@@ -59,11 +65,47 @@ pub fn broadcast(config: Config) -> (BroadcastWriter, BroadcastReader) {
     (writer, BroadcastReader { shared })
 }
 
-struct Shared {
+pub(crate) struct Shared {
     catalog: watch::Sender<Arc<Catalog>>,
-    /// The live tracks, for readers to subscribe to. Changed before the
-    /// catalog advertises the change.
-    published: Mutex<Vec<Published>>,
+    registry: Mutex<Registry>,
+    /// Told on every write and track change: what interleaves wait on.
+    pub(crate) changed: Notify,
+    /// Told when lossless readers stop holding a track past its retention.
+    drained: Arc<Notify>,
+}
+
+/// The live tracks, for readers to subscribe to, and the holds every new
+/// track keeps. Changed before the catalog advertises a change.
+#[derive(Default)]
+struct Registry {
+    tracks: Vec<Published>,
+    /// The lossless interleaves, which hold each track from its first frame.
+    holds: Vec<Hold>,
+}
+
+/// A lossless interleave's hold, and the tracks opened since it last
+/// looked: it reads each of them, even one that ended before it looked.
+struct Hold {
+    id: u64,
+    opened: Vec<Published>,
+}
+
+impl Shared {
+    /// Waits until no lossless reader holds a track past its retention.
+    async fn ready(&self) {
+        loop {
+            let mut drained = pin!(self.drained.notified());
+            drained.as_mut().enable();
+            let backlogged = lock(&self.registry)
+                .tracks
+                .iter()
+                .any(|track| track.ring.backlogged());
+            if !backlogged {
+                return;
+            }
+            drained.await;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -115,6 +157,16 @@ impl BroadcastWriter {
         self.write_any(track.id, C::into_any(frame));
     }
 
+    /// Waits until no [`Lag::Lossless`] reader holds a track past its
+    /// retention; at once when none does.
+    ///
+    /// A source that waits for this before each read, as file inputs do,
+    /// never makes a lossless reader skip, and holds no more than a read's
+    /// worth of frames past the retention. Writing itself never blocks.
+    pub async fn ready(&self) {
+        self.shared.ready().await;
+    }
+
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -157,7 +209,7 @@ impl BroadcastWriter {
             generation: self.slots[index].entry.generation,
         };
         self.slots[index].entry = entry.clone();
-        for published in lock(&self.shared.published).iter_mut() {
+        for published in lock(&self.shared.registry).tracks.iter_mut() {
             if published.entry.info.id == entry.info.id {
                 published.entry = entry.clone();
             }
@@ -180,11 +232,26 @@ impl BroadcastWriter {
         }
         // A frame for a track never announced, or already removed, has no
         // description to go by.
-        if let Some(slot) = self.slots.iter().find(|slot| slot.entry.info.id == id) {
-            frame.visit(WriteFrame {
-                ring: slot.ring.as_any(),
-            });
+        let Some(index) = self.position(id) else {
+            return;
+        };
+        // A configuration a frame reveals describes its track from then on,
+        // for readers that join later.
+        let current = &self.slots[index].entry.info;
+        if let Some(params) = frame.config_params()
+            && discriminant(&params) == discriminant(&current.params)
+            && params != current.params
+        {
+            let info = TrackInfo {
+                params,
+                ..current.clone()
+            };
+            self.announce(info);
         }
+        frame.visit(WriteFrame {
+            ring: self.slots[index].ring.as_any(),
+        });
+        self.shared.changed.notify_waiters();
     }
 
     /// Creates the ring for `info` as a new generation and advertises it, in
@@ -208,21 +275,29 @@ impl BroadcastWriter {
             entry.info.id,
             entry.info.params.name()
         );
-        let ring = entry.info.params.visit(NewRing {
-            id: entry.info.id,
-            grouping,
-        });
-        let slot = Published { entry, ring };
-        {
-            let mut published = lock(&self.shared.published);
-            match published
+        let slot = {
+            let mut registry = lock(&self.shared.registry);
+            let holds: Vec<u64> = registry.holds.iter().map(|hold| hold.id).collect();
+            let ring = entry.info.params.visit(NewRing {
+                id: entry.info.id,
+                grouping,
+                holds: &holds,
+                drained: self.shared.drained.clone(),
+            });
+            let slot = Published { entry, ring };
+            for hold in &mut registry.holds {
+                hold.opened.push(slot.clone());
+            }
+            match registry
+                .tracks
                 .iter_mut()
                 .find(|p| p.entry.info.id == slot.entry.info.id)
             {
                 Some(existing) => *existing = slot.clone(),
-                None => published.push(slot.clone()),
+                None => registry.tracks.push(slot.clone()),
             }
-        }
+            slot
+        };
         let advertised = slot.entry.clone();
         self.update_catalog(|catalog| {
             match catalog
@@ -244,9 +319,14 @@ impl BroadcastWriter {
         log::debug!("track {id} removed");
         let slot = self.slots.remove(index);
         self.mend(id);
-        self.update_catalog(|catalog| catalog.tracks.retain(|e| e.info.id != id));
-        lock(&self.shared.published).retain(|p| p.entry.info.id != id);
+        lock(&self.shared.registry)
+            .tracks
+            .retain(|p| p.entry.info.id != id);
+        // Ended before the catalog change wakes the interleaves, which read
+        // the ring when it does.
         slot.ring.end(End::Removed);
+        self.update_catalog(|catalog| catalog.tracks.retain(|e| e.info.id != id));
+        self.shared.drained.notify_waiters();
     }
 
     /// Forgets a break for a track that ended before its next frame: the
@@ -265,6 +345,7 @@ impl BroadcastWriter {
             change(catalog);
             catalog.version += 1;
         });
+        self.shared.changed.notify_waiters();
     }
 }
 
@@ -288,24 +369,50 @@ impl Drop for BroadcastWriter {
         for slot in &self.slots {
             slot.ring.end(End::Closed);
         }
-        lock(&self.shared.published).clear();
+        lock(&self.shared.registry).tracks.clear();
         self.update_catalog(|catalog| {
             catalog.tracks.clear();
             catalog.closed = true;
         });
+        self.shared.drained.notify_waiters();
     }
 }
 
-struct NewRing {
+struct NewRing<'a> {
     id: TrackId,
     grouping: Grouping,
+    holds: &'a [u64],
+    drained: Arc<Notify>,
 }
 
-impl ParamsVisitor for NewRing {
+impl ParamsVisitor for NewRing<'_> {
     type Output = Arc<dyn ErasedTrack>;
 
     fn visit<C: Codec>(self, _config: Option<&C::Config>) -> Arc<dyn ErasedTrack> {
-        Arc::new(Ring::<C>::new(self.id, self.grouping))
+        Arc::new(Ring::<C>::new(
+            self.id,
+            self.grouping,
+            self.holds,
+            self.drained,
+        ))
+    }
+}
+
+struct OpenReader {
+    ring: Arc<dyn ErasedTrack>,
+    entry: CatalogEntry,
+    lag: Lag,
+    hold: Option<u64>,
+}
+
+impl ParamsVisitor for OpenReader {
+    type Output = Option<Box<dyn ErasedReader>>;
+
+    fn visit<C: Codec>(self, _config: Option<&C::Config>) -> Self::Output {
+        let ring = self.ring.into_any().downcast::<Ring<C>>().ok()?;
+        Some(Box::new(TrackReader::new(
+            ring, self.entry, self.lag, self.hold,
+        )))
     }
 }
 
@@ -356,7 +463,7 @@ impl<C: Codec> fmt::Debug for TrackHandle<C> {
 /// The consuming side of a broadcast; cheap to clone.
 #[derive(Clone)]
 pub struct BroadcastReader {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl fmt::Debug for BroadcastReader {
@@ -387,7 +494,8 @@ impl BroadcastReader {
         id: TrackId,
         lag: Lag,
     ) -> Result<TrackReader<C>, TrackError> {
-        let published = lock(&self.shared.published)
+        let published = lock(&self.shared.registry)
+            .tracks
             .iter()
             .find(|p| p.entry.info.id == id)
             .cloned()
@@ -402,7 +510,115 @@ impl BroadcastReader {
                 expected: C::NAME,
                 found,
             })?;
-        Ok(TrackReader::new(ring, published.entry, lag))
+        Ok(TrackReader::new(ring, published.entry, lag, None))
+    }
+
+    /// Every track merged into one stream of track events in decode order,
+    /// read with `lag`: what a muxer such as a TS output consumes. See
+    /// [`Interleave`].
+    pub fn interleave(&self, lag: Lag) -> Interleave {
+        Interleave::new(self.clone(), lag)
+    }
+
+    /// A reader of the track `entry` describes, of any codec, if that
+    /// generation is still published.
+    pub(crate) fn open(
+        &self,
+        entry: &CatalogEntry,
+        lag: Lag,
+        hold: Option<u64>,
+    ) -> Option<Box<dyn ErasedReader>> {
+        let published = lock(&self.shared.registry)
+            .tracks
+            .iter()
+            .find(|p| {
+                p.entry.info.id == entry.info.id && p.entry.generation == entry.generation
+            })
+            .cloned()?;
+        let Published { entry, ring } = published;
+        let params = entry.info.params.clone();
+        params.visit(OpenReader {
+            ring,
+            entry,
+            lag,
+            hold,
+        })
+    }
+
+    /// A new hold that every track keeps from now on: those published now
+    /// from their oldest whole group, and those to come from their first
+    /// frame. [`opened`](Self::opened) hands them over.
+    pub(crate) fn hold_all(&self) -> u64 {
+        let id = new_hold();
+        let mut registry = lock(&self.shared.registry);
+        for track in &registry.tracks {
+            track.ring.hold(id);
+        }
+        let opened = registry.tracks.clone();
+        registry.holds.push(Hold { id, opened });
+        id
+    }
+
+    /// Readers of the tracks opened since `hold` last looked, each taking
+    /// the hold over, with their current descriptions.
+    pub(crate) fn opened(
+        &self,
+        hold: u64,
+        lag: Lag,
+    ) -> Vec<(CatalogEntry, Box<dyn ErasedReader>)> {
+        let opened = {
+            let mut registry = lock(&self.shared.registry);
+            let Registry { tracks, holds } = &mut *registry;
+            let Some(held) = holds.iter_mut().find(|held| held.id == hold) else {
+                return Vec::new();
+            };
+            let mut opened = std::mem::take(&mut held.opened);
+            // A description updated in place since.
+            for track in &mut opened {
+                if let Some(current) = tracks
+                    .iter()
+                    .find(|current| Arc::ptr_eq(&current.ring, &track.ring))
+                {
+                    track.entry = current.entry.clone();
+                }
+            }
+            opened
+        };
+        opened
+            .into_iter()
+            .filter_map(|Published { entry, ring }| {
+                let params = entry.info.params.clone();
+                let reader = params.visit(OpenReader {
+                    ring,
+                    entry: entry.clone(),
+                    lag,
+                    hold: Some(hold),
+                })?;
+                Some((entry, reader))
+            })
+            .collect()
+    }
+
+    /// Lets go of a hold from [`hold_all`](Self::hold_all).
+    pub(crate) fn release_all(&self, hold: u64) {
+        let opened = {
+            let mut registry = lock(&self.shared.registry);
+            let index = registry.holds.iter().position(|held| held.id == hold);
+            let opened = index.map(|index| registry.holds.remove(index).opened);
+            for track in &registry.tracks {
+                track.ring.release(hold);
+            }
+            opened
+        };
+        // Tracks that ended before the interleave took them.
+        for track in opened.into_iter().flatten() {
+            track.ring.release(hold);
+        }
+    }
+
+    /// Waits until no lossless reader holds a track past its retention.
+    pub(crate) async fn ready(&self) {
+        self.shared.ready().await;
     }
 
     /// Destructures the current catalog into typed readers; see [`Select`].

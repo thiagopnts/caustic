@@ -43,8 +43,9 @@ pub struct Packet {
     pub payload: Bytes,
 }
 
-/// The PID of null packets, which carry nothing.
-pub(crate) const NULL_PID: u16 = 0x1FFF;
+/// The PID of null packets, which carry nothing; as a PMT's PCR PID, it
+/// says the program has no PCR.
+pub const NULL_PID: u16 = 0x1FFF;
 
 /// Parses one 188-byte transport packet.
 ///

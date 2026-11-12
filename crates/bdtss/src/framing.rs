@@ -1,4 +1,9 @@
-//! MPEG-TS into lumen track events: the TS demux of a caustic ingest.
+//! MPEG-TS and lumen track events: the TS demux of a caustic ingest, and
+//! the TS mux of its outputs.
+//!
+//! [`TsMux`] goes the other way, from the track events of one program to
+//! transport stream bytes; its documentation covers how each codec is
+//! carried.
 //!
 //! [`TsDemux`] is an `Inline` stage from transport stream bytes to
 //! [`TrackEvent`]s for one program. The program's PMT is the authority: each
@@ -57,6 +62,10 @@ use lumen::time::{Timescale, Timestamp, Unwrapper};
 use lumen::track::{TrackEvent, TrackId, TrackInfo, TrackTable};
 
 pub use cleave::framing::Extract;
+
+mod mux;
+
+pub use mux::TsMux;
 
 use crate::demuxer::{DataKind, DemuxerData, PacketSize};
 use crate::psi::{ElementaryStream, Pat, Pmt};

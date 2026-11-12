@@ -83,19 +83,57 @@ impl Tracks {
                 return None;
             }
             if self.primed && self.catalog.changed().await.is_err() {
-                self.done = true;
-                let gone = std::mem::take(&mut self.known);
-                self.pending.extend(
-                    gone.into_iter()
-                        .map(|entry| TrackChange::Removed(entry.info.id)),
-                );
+                self.end();
                 continue;
             }
-            self.primed = true;
-            let catalog = self.catalog.borrow_and_update().clone();
-            self.diff(&catalog);
-            self.done = catalog.closed;
+            self.refresh();
         }
+    }
+
+    /// The next change without waiting: `None` when there is none yet, or
+    /// once the broadcast has ended and every removal has been reported.
+    pub(crate) fn try_next(&mut self) -> Option<TrackChange> {
+        loop {
+            if let Some(change) = self.pending.pop_front() {
+                return Some(change);
+            }
+            if self.done {
+                return None;
+            }
+            if self.primed {
+                match self.catalog.has_changed() {
+                    Ok(false) => return None,
+                    Ok(true) => {}
+                    Err(_) => {
+                        self.end();
+                        continue;
+                    }
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    /// Whether the broadcast has ended and every removal has been reported.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.done && self.pending.is_empty()
+    }
+
+    fn refresh(&mut self) {
+        self.primed = true;
+        let catalog = self.catalog.borrow_and_update().clone();
+        self.diff(&catalog);
+        self.done = catalog.closed;
+    }
+
+    /// The catalog is gone: every track it listed leaves.
+    fn end(&mut self) {
+        self.done = true;
+        let gone = std::mem::take(&mut self.known);
+        self.pending.extend(
+            gone.into_iter()
+                .map(|entry| TrackChange::Removed(entry.info.id)),
+        );
     }
 
     fn diff(&mut self, catalog: &Catalog) {

@@ -41,7 +41,8 @@ fn frames(pes_payloads: Vec<Bytes>) {
   is copied, once.
 - `av1::from_start_codes` and `av1::to_start_codes` convert between the
   low-overhead format and the start code format of AV1's MPEG-2 TS
-  carriage.
+  carriage, and `aac::AdtsHeader::from_audio_specific_config` builds the
+  ADTS header that carries raw AAC frames back into TS.
 
 ## Features
 

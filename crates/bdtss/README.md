@@ -2,7 +2,8 @@
 
 A safe Rust MPEG-TS demuxer with PAT/PMT discovery, PES reassembly, private
 sections such as SCTE-35 cues, and PTS/DTS extraction. Supports 188-byte TS,
-192-byte M2TS, and 204-byte DVB framing.
+192-byte M2TS, and 204-byte DVB framing. It writes transport streams too:
+tables, PES packets, and the PCR, with a mux over lumen track events.
 
 ## Usage
 
@@ -56,6 +57,11 @@ fn demux() -> std::io::Result<()> {
 - `reset` forgets the packet state, as a reconnect requires, and keeps what
   the tables declared.
 
+Writing goes the other way: `Pat::to_section` and `Pmt::to_section` encode
+tables, and a `Packetizer` cuts sections and PES packets into packets, with
+a continuity counter per PID and adaptation fields for the PCR, random
+access points, and stuffing.
+
 With the `lumen` feature, `framing::TsDemux` turns transport stream bytes
 into the track events of one program, with cleave's parsers per stream:
 
@@ -71,13 +77,39 @@ drops them. H.264, H.265, AV1 (in AOM's TS carriage), AAC, and SCTE-35 are
 parsed; anything else passes through as `Opaque`, with its stream type and
 descriptors.
 
+`framing::TsMux` is the stage back, from the track events of one program,
+in decode order, to TS bytes:
+
+```rust,ignore
+let mut remux = TsDemux::new().then(TsMux::new()); // a remux, frame for frame
+remux.push(bytes, &mut chunks);                     // whole packets per event
+```
+
+- Tracks keep their PIDs: a TS source's, or the first free ones from
+  `0x100`. Track changes produce a new PMT version before the next frame,
+  and the PAT and PMT repeat every 100 ms of media time. A declared track
+  is listed before its configuration is known, so a remux lists what the
+  source PMT did, silent PIDs included.
+- H.264 and H.265 access units get start codes and, when they lack one, an
+  access unit delimiter. AV1 follows AOM's carriage, AAC gets ADTS headers
+  from its configuration, SCTE-35 sections go out as they are, with `CUEI`
+  registered for the program, and opaque streams keep their stream type
+  and descriptors.
+- The PCR rides on the first video track, or the first audio track, and
+  moves in a new PMT version when that track leaves. It runs 700 ms behind
+  the latest decode time (`pcr_delay`), every 40 ms of media time, in
+  packets of its own when its track is silent, and never goes back, late
+  frames included, but across a jump in the input's time base, which it
+  marks with a `discontinuity_indicator`.
+
 Run the file example with `RUST_LOG=info cargo run -p bdtss --example demux_file -- stream.ts`.
 
 ## Features
 
 All features are opt-in:
 
-- `lumen`: the `framing` module, from TS bytes to lumen track events.
+- `lumen`: the `framing` module, from TS bytes to lumen track events and
+  back.
 - `serde`: serialization for public data types.
 - `tracing`: metadata-only spans around parsing and reassembly hot paths.
 

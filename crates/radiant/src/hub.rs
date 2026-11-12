@@ -95,6 +95,9 @@ struct Entry {
     rebase: Rebase,
     /// The session publishing now, if any.
     session: watch::Sender<Option<u64>>,
+    /// Whether a session has published the broadcast yet: the first one,
+    /// after a subscriber opened it, continues nothing.
+    published: bool,
 }
 
 /// The broadcasts a hub lists, for its watchers.
@@ -155,41 +158,80 @@ impl Hub {
                 if current.is_some() && self.shared.config.publish == Publish::Reject {
                     return Err(PublishError::Taken(name.to_string()));
                 }
-                match current {
-                    Some(_) => {
+                let takeover = guard.published;
+                match (current, takeover) {
+                    (Some(_), _) => {
                         log::info!("a new session replaced the publisher of {name}")
                     }
-                    None => log::info!("a new session took {name} back"),
+                    (None, true) => log::info!("a new session took {name} back"),
+                    (None, false) => log::info!("broadcast {name} started"),
                 }
                 guard.session.send_replace(Some(session));
+                guard.published = true;
                 let Entry { rebase, writer, .. } = &mut *guard;
-                if let Some(writer) = writer {
+                if let Some(writer) = writer
+                    && takeover
+                {
                     rebase.push(TrackEvent::Discontinuity, writer);
                 }
                 drop(guard);
-                return Ok(self.publisher(name, entry, reader, session, true));
+                return Ok(self.publisher(name, entry, reader, session, takeover));
             }
         }
 
+        let (entry, reader) = self.open(&mut state, name, Some(session));
+        log::info!("broadcast {name} started");
+        Ok(self.publisher(name, entry, reader, session, false))
+    }
+
+    /// The broadcast published as `name`, or else a new one that waits for
+    /// its first publisher, so readers can attach before its first frame is
+    /// written, as a lossless output must. That first publisher continues
+    /// nothing, so no discontinuity is marked. `None` once the hub has
+    /// closed.
+    ///
+    /// The new broadcast is listed like any other, and lasts until a
+    /// publisher's departure ends it, as the hub's [`Disconnect`] policy
+    /// says, or [`end`](Self::end) or [`close`](Self::close) does.
+    #[cfg_attr(feature = "tracing", tracing::instrument(level = "debug", skip(self)))]
+    pub fn subscribe(&self, name: &str) -> Option<BroadcastReader> {
+        let mut state = lock(&self.shared.state);
+        if state.closed {
+            return None;
+        }
+        if let Some(listed) = state.broadcasts.get(name) {
+            return Some(listed.reader.clone());
+        }
+        let (_, reader) = self.open(&mut state, name, None);
+        log::info!("broadcast {name} waits for its first publisher");
+        Some(reader)
+    }
+
+    /// Lists a new broadcast as `name`, published by `session` if any.
+    fn open(
+        &self,
+        state: &mut State,
+        name: &str,
+        session: Option<u64>,
+    ) -> (Arc<Mutex<Entry>>, BroadcastReader) {
         let (writer, reader) = broadcast(self.shared.config.broadcast);
         let entry = Arc::new(Mutex::new(Entry {
             writer: Some(writer),
             rebase: (self.shared.timeline)(),
-            session: watch::Sender::new(Some(session)),
+            session: watch::Sender::new(session),
+            published: session.is_some(),
         }));
         state.generations += 1;
-        let generation = state.generations;
         state.broadcasts.insert(
             name.to_string(),
             Listed {
                 entry: entry.clone(),
                 reader: reader.clone(),
-                generation,
+                generation: state.generations,
             },
         );
-        self.shared.relist(&state);
-        log::info!("broadcast {name} started");
-        Ok(self.publisher(name, entry, reader, session, false))
+        self.shared.relist(state);
+        (entry, reader)
     }
 
     fn publisher(
@@ -371,6 +413,13 @@ impl Publisher {
             .filter(|entry| entry.info.parent.is_none())
             .map(|entry| entry.info.clone())
             .collect()
+    }
+
+    /// Waits until the broadcast's lossless readers have caught up, as a
+    /// source that must not outrun them does before each read; see
+    /// [`BroadcastWriter::ready`].
+    pub async fn ready(&self) {
+        self.reader.ready().await;
     }
 
     /// Whether this session still publishes: no newer one has replaced it,

@@ -115,6 +115,8 @@ fn frames_carry_timing_flags_and_configuration() {
 
     let mut any = H264::into_any(frame);
     assert_eq!((any.pts(), any.dts()), (at(40), at(0)));
+    assert_eq!(any.config_params(), Some(H264::params(Some(avc(720)))));
+    assert_eq!(H264::into_any(picture(0, &[SLICE])).config_params(), None);
     let (pts, _) = any.times_mut();
     *pts = at(80);
     assert_eq!(any.pts(), at(80));

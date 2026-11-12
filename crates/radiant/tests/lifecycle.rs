@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use common::*;
 use lumen::codec::{
@@ -360,4 +362,36 @@ fn typed_handles_refuse_another_codec() {
         reader.track::<H264>(VIDEO, Lag::Live).err(),
         Some(TrackError::Unknown(VIDEO))
     );
+}
+
+#[tokio::test]
+async fn configurations_frames_reveal_describe_their_tracks() {
+    let (mut writer, reader) = broadcast(Config::default());
+    let mut changes = reader.tracks();
+    writer.emit(TrackEvent::Added(TrackInfo::declared::<H264>(
+        VIDEO,
+        Timescale::MPEG,
+    )));
+    assert_eq!(added(changes.next().await), VIDEO);
+
+    writer.emit(TrackEvent::frame(
+        VIDEO,
+        picture(0, true).with_config(Arc::new(avc(720))),
+    ));
+    match changes.next().await {
+        Some(TrackChange::Updated(entry)) => {
+            assert_eq!(entry.info.config::<H264>(), Some(&avc(720)));
+        }
+        other => panic!("expected the configuration, got {other:?}"),
+    }
+    let late = reader.track::<H264>(VIDEO, Lag::Live).unwrap();
+    assert_eq!(late.config(), Some(&avc(720)), "a late joiner knows it");
+
+    // The same configuration again changes nothing.
+    let version = reader.catalog().borrow().version;
+    writer.emit(TrackEvent::frame(
+        VIDEO,
+        picture(40, true).with_config(Arc::new(avc(720))),
+    ));
+    assert_eq!(reader.catalog().borrow().version, version);
 }

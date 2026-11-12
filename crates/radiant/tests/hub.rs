@@ -264,3 +264,56 @@ fn publishers_race_safely_across_threads() {
     }
     assert_eq!(hub.names(), ["live/race"], "one broadcast, kept");
 }
+
+#[test]
+fn a_subscriber_opens_a_broadcast_before_its_publisher() {
+    let hub = hub(Publish::Reject, Disconnect::End);
+    let reader = hub.subscribe("files/job").expect("the hub is open");
+    assert_eq!(hub.names(), ["files/job"], "listed while it waits");
+    let mut interleave = reader.interleave(Lag::Lossless);
+
+    let mut publisher = hub.publish("files/job").unwrap();
+    assert!(
+        !publisher.resumed(),
+        "the first publisher continues nothing"
+    );
+    stream_video(&mut publisher, 10_000);
+    assert!(
+        hub.subscribe("files/job").is_some_and(|again| again
+            .catalog()
+            .borrow()
+            .tracks
+            .len()
+            == 1),
+        "the same broadcast"
+    );
+    drop(publisher);
+    assert!(hub.get("files/job").is_none(), "it ended with its session");
+
+    // The interleave held the broadcast from its first frame, which no
+    // discontinuity marks.
+    let mut flags = Vec::new();
+    while let Some(Some(event)) = now(interleave.next()) {
+        if let TrackEvent::Frame(_, frame) = event {
+            flags.push(frame.flags());
+        }
+    }
+    assert_eq!(flags, [FrameFlags::KEY, FrameFlags::NONE, FrameFlags::NONE]);
+
+    hub.close();
+    assert!(hub.subscribe("files/job").is_none());
+}
+
+#[test]
+fn a_waiting_broadcast_is_taken_over_like_a_new_one_under_reject() {
+    let hub = hub(Publish::Reject, Disconnect::Keep);
+    let _reader = hub.subscribe("live/cam1").unwrap();
+    let first = hub.publish("live/cam1").unwrap();
+    assert!(matches!(
+        hub.publish("live/cam1"),
+        Err(PublishError::Taken(name)) if name == "live/cam1"
+    ));
+    drop(first);
+    let again = hub.publish("live/cam1").unwrap();
+    assert!(again.resumed(), "a later session takes it back");
+}
