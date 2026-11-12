@@ -14,11 +14,16 @@
 //! untouched, including the 1501/1502-tick steps of 59.94 fps video at
 //! 90 kHz. Keep one rebaser for the life of a broadcast, not a connection, so
 //! a reconnect continues the timeline instead of restarting it.
+//!
+//! Some payloads carry times of their own on the source clock, such as the
+//! splice times of SCTE-35 cues. [`Rebase::retime`] registers a hook that
+//! moves them with their frame.
 
+use std::fmt;
 use std::time::Duration;
 
-use crate::codec::Kind;
-use crate::frame::FrameFlags;
+use crate::codec::{AnyFrame, Codec, Kind};
+use crate::frame::{Frame, FrameFlags};
 use crate::stage::{Emit, Inline, Stage};
 use crate::time::Timestamp;
 use crate::track::{TrackEvent, TrackId};
@@ -50,6 +55,23 @@ pub struct Rebase {
     /// Each epoch's offset, oldest first.
     epochs: Vec<Timestamp>,
     lanes: Vec<Lane>,
+    retimers: Vec<Retimer>,
+}
+
+/// A payload hook registered through [`Rebase::retime`], erased over its
+/// codec.
+struct Retimer {
+    codec: &'static str,
+    retime: Box<RetimeFn>,
+}
+
+/// A hook that takes a frame and the shift rebasing applied to it.
+type RetimeFn = dyn FnMut(&mut AnyFrame, Timestamp) + Send + Sync;
+
+impl fmt::Debug for Retimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Retimer").field(&self.codec).finish()
+    }
 }
 
 #[derive(Debug)]
@@ -72,7 +94,29 @@ impl Rebase {
             config,
             epochs: Vec::new(),
             lanes: Vec::new(),
+            retimers: Vec::new(),
         }
+    }
+
+    /// Also moves the times that `C` payloads carry inside them, such as
+    /// SCTE-35 splice times, along with their frames.
+    ///
+    /// Whenever rebasing shifts a `C` frame, `retime` receives the frame,
+    /// with its timestamps already shifted, and the shift, in the frame's
+    /// timescale. Frames that rebasing leaves in place are not passed to it.
+    pub fn retime<C: Codec>(
+        mut self,
+        mut retime: impl FnMut(&mut Frame<C>, Timestamp) + Send + Sync + 'static,
+    ) -> Self {
+        self.retimers.push(Retimer {
+            codec: C::NAME,
+            retime: Box::new(move |frame, shift| {
+                if let Some(frame) = C::from_any_mut(frame) {
+                    retime(frame, shift);
+                }
+            }),
+        });
+        self
     }
 
     /// Epochs opened so far: one, plus one per discontinuity.
@@ -158,11 +202,18 @@ impl Stage for Rebase {
     fn push(&mut self, event: TrackEvent, out: &mut impl Emit<TrackEvent>) {
         match event {
             TrackEvent::Frame(id, mut frame) => {
-                let offset = self.offset(id, frame.dts(), frame.flags());
+                let source = frame.dts();
+                let offset = self.offset(id, source, frame.flags());
                 let (pts, dts) = frame.times_mut();
                 *pts = pts.add_ticks(offset);
                 if let Some(dts) = dts {
                     *dts = dts.add_ticks(offset);
+                }
+                if offset != 0 {
+                    let shift = Timestamp::new(offset, source.scale());
+                    for retimer in &mut self.retimers {
+                        (retimer.retime)(&mut frame, shift);
+                    }
                 }
                 out.emit(TrackEvent::Frame(id, frame));
             }

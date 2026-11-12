@@ -128,6 +128,8 @@ pub trait Codec: Send + Sync + Sized + 'static {
         reason = "the frame comes back by value so it can be routed elsewhere without an allocation"
     )]
     fn try_from_any(frame: AnyFrame) -> Result<Frame<Self>, AnyFrame>;
+    /// The typed frame, if `frame` belongs to this codec.
+    fn from_any_mut(frame: &mut AnyFrame) -> Option<&mut Frame<Self>>;
 }
 
 /// Any video codec.
@@ -197,6 +199,14 @@ macro_rules! codecs {
                         AnyFrame::$name(frame) => Ok(frame),
                         #[allow(unreachable_patterns)]
                         other => Err(other),
+                    }
+                }
+
+                fn from_any_mut(frame: &mut AnyFrame) -> Option<&mut Frame<Self>> {
+                    match frame {
+                        AnyFrame::$name(frame) => Some(frame),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
                     }
                 }
             }

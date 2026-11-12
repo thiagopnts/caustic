@@ -1,13 +1,17 @@
-//! One timeline per broadcast: rebasing, discontinuities, and reconnects.
+//! One timeline per broadcast: rebasing, discontinuities, reconnects, and
+//! payload retiming.
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bytes::Bytes;
 use common::*;
-use lumen::codec::{Aac, H264, NalUnits, Scte35};
+use lumen::codec::{Aac, AnyFrame, H264, NalUnits, Scte35};
 use lumen::frame::{Frame, FrameFlags};
 use lumen::stage::Stage;
-use lumen::time::Timescale;
+use lumen::time::{Timescale, Timestamp};
 use lumen::timeline::{Rebase, RebaseConfig};
 use lumen::track::{TrackEvent, TrackId, TrackInfo};
 
@@ -133,4 +137,64 @@ fn a_returning_track_rejoins_the_current_epoch() {
     // clock. It rejoins as a new lane, not as a discontinuity of its old one.
     assert_eq!(rebased(&mut rebase, a(AUDIO_1, 1_800_000)), 990_000);
     assert_eq!(rebase.epochs(), 1);
+}
+
+#[test]
+fn retimers_move_payload_times_with_their_frames() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    // The hook stamps the shift it saw into the payload, in its timescale.
+    let mut rebase =
+        Rebase::new(RebaseConfig::default()).retime::<Scte35>(move |cue, shift| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let stamp = format!("{}@{}", shift.ticks(), shift.scale().hz());
+            cue.payload = Bytes::from(stamp);
+        });
+    announce(&mut rebase, h264_track(VIDEO));
+    announce(
+        &mut rebase,
+        TrackInfo::new::<Scte35>(CUES, (), Timescale::MPEG),
+    );
+    let ten_hours = 10 * 3_600 * 90_000;
+    assert_eq!(rebased(&mut rebase, v(ten_hours)), 90_000);
+
+    let mut cue = |time: Timestamp| {
+        let mut out = Vec::new();
+        rebase.push(
+            TrackEvent::frame(CUES, Frame::<Scte35>::new(time, Bytes::new())),
+            &mut out,
+        );
+        match out.pop() {
+            Some(TrackEvent::Frame(_, AnyFrame::Scte35(cue))) => cue,
+            other => panic!("expected a cue, got {other:?}"),
+        }
+    };
+    let shifted = cue(ticks(ten_hours + 9_000));
+    assert_eq!(shifted.pts, ticks(99_000));
+    assert_eq!(shifted.payload, format!("{}@90000", 90_000 - ten_hours));
+    // A cue on another clock rate gets the shift in its own timescale.
+    let micros = Timestamp::new(ten_hours / 9 * 100, Timescale::MICROS);
+    let shifted = cue(micros);
+    assert_eq!(shifted.pts, ticks(90_000));
+    assert_eq!(
+        shifted.payload,
+        format!("{}@1000000", (90_000 - ten_hours) / 9 * 100)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(format!("{rebase:?}").contains("Retimer(\"Scte35\")"));
+}
+
+#[test]
+fn retimers_skip_frames_that_stay_in_place() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut rebase =
+        Rebase::new(RebaseConfig::default()).retime::<Scte35>(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+    // A source already starting at the headroom needs no shift.
+    assert_eq!(rebased(&mut rebase, v(90_000)), 90_000);
+    let cue = Frame::<Scte35>::new(ticks(99_000), Bytes::from_static(b"cue"));
+    assert_eq!(rebased(&mut rebase, TrackEvent::frame(CUES, cue)), 99_000);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
