@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use cleave::aac::AdtsHeader;
-use cleave::{av1, h264, h265};
+use cleave::{av1, config, h264, h265};
 use lumen::codec::{
     AacConfig, AnyFrame, CodecParams, Kind, NalUnits, OpaqueConfig, OpaqueFormat,
 };
@@ -56,7 +56,7 @@ const AV1_TEMPORAL_DELIMITER: &[u8] = &[0, 0, 1, 0x12, 0x00, 0x03];
 ///
 /// | Track | Stream type | Payload |
 /// |---|---|---|
-/// | `H264`, `H265` | `0x1B`, `0x24` | the NAL units, with start codes and an access unit delimiter |
+/// | `H264`, `H265` | `0x1B`, `0x24` | the NAL units, with start codes, an access unit delimiter, and the configuration's parameter sets before keyframes that lack them |
 /// | `Av1` | private data (`0x06`) registered as `AV01` | the temporal unit in the start code format of AOM's carriage |
 /// | `Aac` | ADTS (`0x0F`) | each frame behind an ADTS header built from its configuration |
 /// | `Scte35` | `0x86` | each `splice_info_section` as it is, with `CUEI` registered for the program |
@@ -281,14 +281,16 @@ impl TsMux {
             data_alignment: true,
         };
         match (&mut stream.format.payload, frame) {
-            (Payload::H264, AnyFrame::H264(frame)) => {
+            (Payload::H264 { sets }, AnyFrame::H264(frame)) => {
                 field.random_access = frame.is_key();
-                let parts = nal_parts(&frame.payload, Nal::H264);
+                let sets = keyframe_sets(frame.is_key(), sets);
+                let parts = nal_parts(&frame.payload, Nal::H264, sets);
                 packets.pes(stream.pid, &header, &parts, field, out);
             }
-            (Payload::H265, AnyFrame::H265(frame)) => {
+            (Payload::H265 { sets }, AnyFrame::H265(frame)) => {
                 field.random_access = frame.is_key();
-                let parts = nal_parts(&frame.payload, Nal::H265);
+                let sets = keyframe_sets(frame.is_key(), sets);
+                let parts = nal_parts(&frame.payload, Nal::H265, sets);
                 packets.pes(stream.pid, &header, &parts, field, out);
             }
             (Payload::Av1 { .. }, AnyFrame::Av1(frame)) => {
@@ -596,8 +598,15 @@ struct Format {
 /// How a track's frames become payloads.
 #[derive(Debug, PartialEq)]
 enum Payload {
-    H264,
-    H265,
+    /// The parameter sets of the track's configuration record, once known,
+    /// for keyframes that lack them, as frames from sources that carry them
+    /// out of band do.
+    H264 {
+        sets: Option<Vec<Bytes>>,
+    },
+    H265 {
+        sets: Option<Vec<Bytes>>,
+    },
     /// The `av1C` record, for the AV1 video descriptor.
     Av1 {
         config: Option<Bytes>,
@@ -633,8 +642,26 @@ impl Format {
             })
         };
         match params {
-            CodecParams::H264(_) => format(0x1B, 0xE0, Bytes::new(), Payload::H264),
-            CodecParams::H265(_) => format(0x24, 0xE0, Bytes::new(), Payload::H265),
+            CodecParams::H264(config) => format(
+                0x1B,
+                0xE0,
+                Bytes::new(),
+                Payload::H264 {
+                    sets: config.as_ref().map(|config| {
+                        parameter_sets(&config.record, config::avc_parameter_sets)
+                    }),
+                },
+            ),
+            CodecParams::H265(config) => format(
+                0x24,
+                0xE0,
+                Bytes::new(),
+                Payload::H265 {
+                    sets: config.as_ref().map(|config| {
+                        parameter_sets(&config.record, config::hevc_parameter_sets)
+                    }),
+                },
+            ),
             CodecParams::Av1(config) => format(
                 0x06,
                 0xBD,
@@ -683,6 +710,12 @@ impl Format {
     /// configuration frames revealed when `newer` declares none.
     fn update(&mut self, newer: Self) {
         let payload = match (&self.payload, newer.payload) {
+            (Payload::H264 { sets }, Payload::H264 { sets: None }) => {
+                Payload::H264 { sets: sets.clone() }
+            }
+            (Payload::H265 { sets }, Payload::H265 { sets: None }) => {
+                Payload::H265 { sets: sets.clone() }
+            }
             (Payload::Av1 { config }, Payload::Av1 { config: None }) => Payload::Av1 {
                 config: config.clone(),
             },
@@ -695,6 +728,21 @@ impl Format {
             (_, payload) => payload,
         };
         *self = Self { payload, ..newer };
+    }
+}
+
+/// The parameter sets a configuration record lists, as slices of it.
+fn parameter_sets(record: &Bytes, list: fn(&[u8]) -> Option<Vec<&[u8]>>) -> Vec<Bytes> {
+    list(record).map_or_else(Vec::new, |sets| {
+        sets.into_iter().map(|set| record.slice_ref(set)).collect()
+    })
+}
+
+/// The parameter sets a keyframe may need.
+fn keyframe_sets(key: bool, sets: &Option<Vec<Bytes>>) -> &[Bytes] {
+    match sets {
+        Some(sets) if key => sets,
+        _ => &[],
     }
 }
 
@@ -767,6 +815,16 @@ impl Nal {
         }
     }
 
+    /// Whether `unit` describes the sequence: an SPS, or for H.265 a VPS.
+    fn is_sequence_set(self, unit: &[u8]) -> bool {
+        match self {
+            Self::H264 => h264::nal_type(unit[0]) == h264::NAL_SPS,
+            Self::H265 => {
+                matches!(h265::nal_type(unit[0]), h265::NAL_VPS | h265::NAL_SPS)
+            }
+        }
+    }
+
     fn is_parameter_set(self, unit: &[u8]) -> bool {
         match self {
             Self::H264 => {
@@ -781,30 +839,42 @@ impl Nal {
 }
 
 /// An access unit's NAL units in the Annex B format, behind an access unit
-/// delimiter when it has none, as TS carriage requires.
-fn nal_parts(units: &NalUnits, nal: Nal) -> Vec<&[u8]> {
+/// delimiter when it has none, as TS carriage requires, and then `sets`
+/// when it carries no parameter sets of its own.
+fn nal_parts<'a>(units: &'a NalUnits, nal: Nal, sets: &'a [Bytes]) -> Vec<&'a [u8]> {
     let units: Vec<&[u8]> = units
         .units()
         .iter()
         .map(|unit| &unit[..])
         .filter(|unit| !unit.is_empty())
         .collect();
-    let mut parts = Vec::with_capacity(2 * units.len() + 2);
-    if units.first().is_none_or(|unit| !nal.is_aud(unit)) {
-        parts.push(START_CODE);
-        parts.push(match nal {
-            Nal::H264 => H264_AUD,
-            Nal::H265 => h265_aud(&units),
-        });
+    let mut parts = Vec::with_capacity(2 * (units.len() + sets.len()) + 2);
+    let rest = match units.split_first() {
+        Some((&first, rest)) if nal.is_aud(first) => {
+            parts.extend([START_CODE, first]);
+            rest
+        }
+        _ => {
+            let aud = match nal {
+                Nal::H264 => H264_AUD,
+                Nal::H265 => h265_aud(&units),
+            };
+            parts.extend([START_CODE, aud]);
+            &units[..]
+        }
+    };
+    if !rest.iter().any(|unit| nal.is_sequence_set(unit)) {
+        for set in sets {
+            parts.extend([START_CODE, &set[..]]);
+        }
     }
-    for unit in units {
-        let first = parts.is_empty();
-        parts.push(if first || nal.is_parameter_set(unit) {
+    for &unit in rest {
+        let start = if nal.is_parameter_set(unit) {
             START_CODE
         } else {
             SHORT_START_CODE
-        });
-        parts.push(unit);
+        };
+        parts.extend([start, unit]);
     }
     parts
 }
@@ -859,7 +929,7 @@ mod tests {
         let idr = Bytes::from_static(&[0x65, 0x88]);
         let units = NalUnits::new(vec![sps, pps, idr]);
         assert_eq!(
-            nal_parts(&units, Nal::H264).concat(),
+            nal_parts(&units, Nal::H264, &[]).concat(),
             [
                 0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE,
                 0, 0, 1, 0x65, 0x88
@@ -868,12 +938,37 @@ mod tests {
         let aud = Bytes::from_static(&[0x09, 0x10]);
         let units = NalUnits::new(vec![aud, Bytes::from_static(&[0x41, 0x9A])]);
         assert_eq!(
-            nal_parts(&units, Nal::H264).concat(),
+            nal_parts(&units, Nal::H264, &[]).concat(),
             [0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x41, 0x9A]
         );
         // H.265: the delimiter takes the picture's temporal sub-layer.
         let trail = Bytes::from_static(&[0x02, 0x03, 0xAF]);
         let units = NalUnits::new(vec![trail]);
-        assert_eq!(nal_parts(&units, Nal::H265)[1], &[0x46, 0x03, 0x50]);
+        assert_eq!(nal_parts(&units, Nal::H265, &[])[1], &[0x46, 0x03, 0x50]);
+
+        // A keyframe without parameter sets gets the configuration's, after
+        // the delimiter; one with its own keeps them.
+        let sets = [
+            Bytes::from_static(&[0x67, 0x42]),
+            Bytes::from_static(&[0x68, 0xCE]),
+        ];
+        let idr = NalUnits::new(vec![Bytes::from_static(&[0x65, 0x88])]);
+        assert_eq!(
+            nal_parts(&idr, Nal::H264, &sets).concat(),
+            [
+                0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE,
+                0, 0, 1, 0x65, 0x88
+            ]
+        );
+        let own = NalUnits::new(vec![
+            Bytes::from_static(&[0x67, 0x4D]),
+            Bytes::from_static(&[0x65, 0x88]),
+        ]);
+        assert_eq!(
+            nal_parts(&own, Nal::H264, &sets).concat(),
+            [
+                0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x4D, 0, 0, 1, 0x65, 0x88
+            ]
+        );
     }
 }

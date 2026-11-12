@@ -613,3 +613,95 @@ fn a_new_time_base_is_marked_on_the_pcr() {
     assert!(pcrs[jumps[1]].1 > pcrs[jumps[1] - 1].1 + 50 * 90_000);
     assert_eq!(frames::<Aac>(&demux(ts), AUDIO).len(), aac.len());
 }
+
+/// `frames` as a source that carries its parameter sets out of band
+/// delivers them: without them in-band, and without configurations.
+fn out_of_band<C: Codec<Payload = lumen::codec::NalUnits>>(
+    frames: &[Frame<C>],
+    parameter_set: impl Fn(u8) -> bool,
+) -> Vec<Frame<C>> {
+    frames
+        .iter()
+        .map(|frame| {
+            let units = frame
+                .payload
+                .units()
+                .iter()
+                .filter(|unit| !parameter_set(unit[0]))
+                .cloned()
+                .collect();
+            Frame {
+                payload: lumen::codec::NalUnits::new(units),
+                config: None,
+                ..frame.clone()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn parameter_sets_carried_out_of_band_go_before_keyframes() {
+    use cleave::{h264, h265};
+    let avc = |header| matches!(h264::nal_type(header), h264::NAL_SPS | h264::NAL_PPS);
+    let h264 = parse(H264Parser::new(), fixture("h264_5994.h264"));
+    let config = h264[0].config.as_deref().unwrap().clone();
+    let bare = out_of_band(&h264, avc);
+    let mut events = vec![TrackEvent::Added(TrackInfo::new::<H264>(
+        VIDEO,
+        config.clone(),
+        Timescale::MPEG,
+    ))];
+    events.extend(
+        bare.iter()
+            .map(|frame| TrackEvent::frame(VIDEO, frame.clone())),
+    );
+    let carried = frames::<H264>(&demux(mux(events)), VIDEO);
+    // The stream decodes as if the parameter sets were in-band all along.
+    assert_eq!(carried.len(), h264.len());
+    assert_eq!(carried[0].config.as_deref(), Some(&config));
+    for (got, want) in carried.iter().zip(&h264) {
+        assert_eq!(
+            (got.pts, got.dts(), got.flags),
+            (want.pts, want.dts(), want.flags)
+        );
+        let has_sps = got
+            .payload
+            .units()
+            .iter()
+            .any(|unit| h264::nal_type(unit[0]) == h264::NAL_SPS);
+        assert_eq!(
+            has_sps,
+            got.is_key(),
+            "parameter sets before each keyframe only"
+        );
+    }
+
+    let hevc = |header| {
+        matches!(
+            h265::nal_type(header),
+            h265::NAL_VPS | h265::NAL_SPS | h265::NAL_PPS
+        )
+    };
+    let h265 = parse(H265Parser::new(), fixture("hevc_2997.h265"));
+    let config = h265[0].config.as_deref().unwrap().clone();
+    let mut events = vec![TrackEvent::Added(TrackInfo::new::<H265>(
+        VIDEO,
+        config.clone(),
+        Timescale::MPEG,
+    ))];
+    events.extend(
+        out_of_band(&h265, hevc)
+            .into_iter()
+            .map(|frame| TrackEvent::frame(VIDEO, frame)),
+    );
+    let carried = frames::<H265>(&demux(mux(events)), VIDEO);
+    assert_eq!(carried.len(), h265.len());
+    assert_eq!(carried[0].config.as_deref(), Some(&config));
+    let without =
+        units::<H265>(|header| hevc(header) || h265::nal_type(header) == h265::NAL_AUD);
+    same(
+        &out_of_band(&h265, hevc),
+        &out_of_band(&carried, hevc),
+        without,
+    );
+}

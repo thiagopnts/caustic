@@ -43,6 +43,13 @@ fn frames(pes_payloads: Vec<Bytes>) {
   low-overhead format and the start code format of AV1's MPEG-2 TS
   carriage, and `aac::AdtsHeader::from_audio_specific_config` builds the
   ADTS header that carries raw AAC frames back into TS.
+- `config` builds avcC, hvcC, and av1C records, and
+  `config::avc_parameter_sets` and `config::hevc_parameter_sets` read a
+  record's parameter sets back.
+- The SPS parsers give the reorder depth a stream declares, H.264's VUI
+  `max_num_reorder_frames` and H.265's `sps_max_num_reorder_pics`, which
+  decode times can be rebuilt from when a container carries presentation
+  times only.
 
 ## Features
 

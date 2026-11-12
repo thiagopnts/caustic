@@ -91,7 +91,8 @@ remux.push(bytes, &mut chunks);                     // whole packets per event
   is listed before its configuration is known, so a remux lists what the
   source PMT did, silent PIDs included.
 - H.264 and H.265 access units get start codes and, when they lack one, an
-  access unit delimiter. AV1 follows AOM's carriage, AAC gets ADTS headers
+  access unit delimiter; keyframes without parameter sets get the ones
+  their configuration record lists. AV1 follows AOM's carriage, AAC gets ADTS headers
   from its configuration, SCTE-35 sections go out as they are, with `CUEI`
   registered for the program, and opaque streams keep their stream type
   and descriptors.

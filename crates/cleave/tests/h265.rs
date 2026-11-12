@@ -71,6 +71,20 @@ fn the_first_keyframe_carries_the_configuration() {
 }
 
 #[test]
+fn the_sps_declares_its_reorder_depth() {
+    let frames = parse(H265Parser::new(), &fixture("hevc_2997.h265"));
+    let record = &frames[0].config.as_ref().expect("configured").record;
+    let sps = cleave::config::hevc_parameter_sets(record)
+        .and_then(|sets| {
+            sets.into_iter()
+                .find(|nal| cleave::h265::nal_type(nal[0]) == cleave::h265::NAL_SPS)
+        })
+        .and_then(cleave::h265::Sps::parse)
+        .expect("an SPS");
+    assert_eq!(sps.max_num_reorder_pics, Some(2));
+}
+
+#[test]
 fn any_chunking_yields_the_same_frames() {
     let stream = fixture("hevc_2997.h265");
     let want = summary(&parse(H265Parser::new(), &stream));

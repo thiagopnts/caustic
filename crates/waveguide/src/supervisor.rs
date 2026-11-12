@@ -249,6 +249,53 @@ impl Supervisor {
         ));
     }
 
+    /// Runs `task` as an input of `hub` on a reactor of its own: one that
+    /// publishes into the hub by itself, such as a MoQ ingest. It is given
+    /// the hub and the shutdown signal, and should end soon after the
+    /// signal, ending what it published: the hub closes once every input
+    /// has ended. An error fails the runtime as an input's does.
+    pub fn input<F, Fut, E>(&mut self, label: &str, task: F, hub: &Hub)
+    where
+        F: FnOnce(Hub, Shutdown) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), E>> + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let hub = self.adopt(hub);
+        let thread = label.to_string();
+        self.inputs.push((
+            label.to_string(),
+            Box::new(move |shutdown| {
+                reactor(&thread, move || async move {
+                    task(hub, shutdown)
+                        .await
+                        .map_err(|error| Failure::Io(io::Error::other(error)))
+                })
+            }),
+        ));
+    }
+
+    /// Runs `task` as an output of `hub` on the runtime that runs
+    /// [`run`](Self::run), started before any input: one that reads the
+    /// hub by itself, such as a MoQ server. It is given the hub and the
+    /// shutdown signal, and should end once the hub closes, which on
+    /// shutdown follows the inputs' end. An error fails the runtime as an
+    /// output's does.
+    pub fn output<F, Fut, E>(&mut self, label: &str, task: F, hub: &Hub)
+    where
+        F: FnOnce(Hub, Shutdown) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let hub = self.adopt(hub);
+        self.outputs.push((
+            label.to_string(),
+            Box::new(move |shutdown| {
+                let task = task(hub, shutdown);
+                Box::pin(async move { task.await.map_err(io::Error::other) })
+            }),
+        ));
+    }
+
     fn adopt(&mut self, hub: &Hub) -> Hub {
         self.hubs.push(hub.clone());
         hub.clone()

@@ -546,7 +546,7 @@ fn describe(es: &ElementaryStream) -> TrackInfo {
         }
         stream_type => {
             let config = OpaqueConfig {
-                kind: opaque_kind(stream_type, &es.descriptors),
+                kind: stream_kind(stream_type, &es.descriptors),
                 format: OpaqueFormat::Ts {
                     stream_type,
                     // A copy, so the config does not keep the input alive.
@@ -562,9 +562,9 @@ fn describe(es: &ElementaryStream) -> TrackInfo {
     }
 }
 
-/// The kind of a stream carried verbatim, from its stream type and
+/// The kind of a TS stream carried verbatim, from its stream type and its
 /// descriptors: AC-3 is audio and teletext is text, for example.
-fn opaque_kind(stream_type: u8, descriptors: &[u8]) -> Kind {
+pub fn stream_kind(stream_type: u8, descriptors: &[u8]) -> Kind {
     match stream_type {
         // MPEG-1, MPEG-2, and MPEG-4 Visual; MVC, JPEG 2000, AVS, Dirac,
         // and VC-1.
@@ -636,17 +636,17 @@ mod tests {
     #[test]
     fn descriptors_give_kinds_registrations_and_languages() {
         let ac3 = [0x6A, 0x01, 0x00];
-        assert_eq!(opaque_kind(0x06, &ac3), Kind::Audio);
+        assert_eq!(stream_kind(0x06, &ac3), Kind::Audio);
         let teletext = [0x0A, 0x04, b'P', b'O', b'R', 0x00, 0x56, 0x00];
-        assert_eq!(opaque_kind(0x06, &teletext), Kind::Text);
+        assert_eq!(stream_kind(0x06, &teletext), Kind::Text);
         assert_eq!(language(&teletext).as_deref(), Some("por"));
         let opus = [0x05, 0x04, b'O', b'p', b'u', b's'];
-        assert_eq!(opaque_kind(0x06, &opus), Kind::Audio);
+        assert_eq!(stream_kind(0x06, &opus), Kind::Audio);
         assert_eq!(registration(&opus), Some(*b"Opus"));
-        assert_eq!(opaque_kind(0x06, &[]), Kind::Data);
-        assert_eq!(opaque_kind(0x15, &[]), Kind::Data, "KLV metadata");
-        assert_eq!(opaque_kind(0x02, &[]), Kind::Video);
-        assert_eq!(opaque_kind(0x81, &[]), Kind::Audio);
+        assert_eq!(stream_kind(0x06, &[]), Kind::Data);
+        assert_eq!(stream_kind(0x15, &[]), Kind::Data, "KLV metadata");
+        assert_eq!(stream_kind(0x02, &[]), Kind::Video);
+        assert_eq!(stream_kind(0x81, &[]), Kind::Audio);
         // A descriptor that runs past the loop ends it.
         assert_eq!(language(&[0x0A, 0x09, b'e', b'n', b'g']), None);
         assert_eq!(language(&[0x0A, 0x04, b'e', b'1', b'g', 0x00]), None);

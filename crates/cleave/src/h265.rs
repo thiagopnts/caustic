@@ -109,6 +109,10 @@ pub struct Sps {
     pub num_units_in_tick: u32,
     /// VUI `vui_time_scale`, or 0 without timing information.
     pub time_scale: u32,
+    /// `sps_max_num_reorder_pics` of the highest sub-layer: how many
+    /// pictures can precede a picture in decode order and follow it in
+    /// output order. `None` when the SPS ends before it.
+    pub max_num_reorder_pics: Option<u32>,
 }
 
 impl Sps {
@@ -169,6 +173,7 @@ impl Sps {
                 .filter(|&b| b <= 8)?,
             num_units_in_tick: 0,
             time_scale: 0,
+            max_num_reorder_pics: None,
         };
         // The VUI is optional: keep whatever it yields before running out.
         let _ = sps.parse_timing(&mut r);
@@ -176,14 +181,14 @@ impl Sps {
     }
 
     /// Walks from `log2_max_pic_order_cnt_lsb_minus4` to the VUI, recording
-    /// its timing information.
+    /// the reorder depth on the way and the VUI's timing information.
     fn parse_timing(&mut self, r: &mut BitReader) -> Option<()> {
         let poc_lsb_bits = r.read_ue().filter(|&bits| bits <= 12)? + 4;
         let max_sub_layer = u32::from(self.max_sub_layers_minus1);
         let first = if r.read_flag()? { 0 } else { max_sub_layer };
         for _ in first..=max_sub_layer {
             r.read_ue()?; // sps_max_dec_pic_buffering_minus1
-            r.read_ue()?; // sps_max_num_reorder_pics
+            self.max_num_reorder_pics = Some(r.read_ue()?);
             r.read_ue()?; // sps_max_latency_increase_plus1
         }
         for _ in 0..6 {

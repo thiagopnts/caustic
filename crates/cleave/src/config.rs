@@ -1,8 +1,10 @@
 //! Decoder configuration records: the `AVCDecoderConfigurationRecord` and
 //! `HEVCDecoderConfigurationRecord` of ISO/IEC 14496-15, and AV1's
 //! `AV1CodecConfigurationRecord`. MP4, CMAF, MoQ catalogs, and WebCodecs
-//! carry them to initialize a decoder. The NAL-based records declare
-//! four-byte NAL lengths (`lengthSizeMinusOne = 3`).
+//! carry them to initialize a decoder. The NAL-based records built here
+//! declare four-byte NAL lengths (`lengthSizeMinusOne = 3`), and
+//! [`avc_parameter_sets`] and [`hevc_parameter_sets`] read any record's
+//! parameter sets back, for streams that must carry them in-band.
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -113,6 +115,60 @@ pub fn av1_codec_config(
     b.freeze()
 }
 
+/// The parameter sets an `AVCDecoderConfigurationRecord` lists: its SPS,
+/// then its PPS, NAL header included and start code excluded, as slices of
+/// `record`. `None` for a record that is not version 1 or is cut short.
+pub fn avc_parameter_sets(record: &[u8]) -> Option<Vec<&[u8]>> {
+    let (&version, rest) = record.split_first()?;
+    let rest = rest.get(4..)?; // profile, compatibility, level, lengthSizeMinusOne
+    if version != 1 {
+        return None;
+    }
+    let (&sps_count, mut rest) = rest.split_first()?;
+    let mut sets = Vec::new();
+    for _ in 0..sps_count & 0x1F {
+        let (nal, next) = take_nal(rest)?;
+        sets.push(nal);
+        rest = next;
+    }
+    let (&pps_count, mut rest) = rest.split_first()?;
+    for _ in 0..pps_count {
+        let (nal, next) = take_nal(rest)?;
+        sets.push(nal);
+        rest = next;
+    }
+    Some(sets)
+}
+
+/// The NAL units an `HEVCDecoderConfigurationRecord`'s arrays list, in
+/// their order: its VPS, SPS, and PPS, and any SEI, NAL header included and
+/// start code excluded, as slices of `record`. `None` for a record that is
+/// not version 1 or is cut short.
+pub fn hevc_parameter_sets(record: &[u8]) -> Option<Vec<&[u8]>> {
+    if *record.first()? != 1 {
+        return None;
+    }
+    let (&arrays, mut rest) = record.get(22..)?.split_first()?;
+    let mut sets = Vec::new();
+    for _ in 0..arrays {
+        let (_nal_type, after) = rest.split_first()?;
+        let (count, after) = after.split_first_chunk::<2>()?;
+        rest = after;
+        for _ in 0..u16::from_be_bytes(*count) {
+            let (nal, next) = take_nal(rest)?;
+            sets.push(nal);
+            rest = next;
+        }
+    }
+    Some(sets)
+}
+
+/// A NAL unit behind its 16-bit length, and what follows it.
+fn take_nal(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = data.split_first_chunk::<2>()?;
+    rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))
+}
+
 fn nals_len<N: AsRef<[u8]>>(nals: &[N]) -> usize {
     nals.iter().map(|nal| 2 + nal.as_ref().len()).sum()
 }
@@ -152,6 +208,41 @@ mod tests {
             &[0, 2, 0x68, 0x5B],
             "baseline has no extension"
         );
+    }
+
+    #[test]
+    fn records_give_their_parameter_sets_back() {
+        let sps = h264::Sps {
+            profile_idc: 100,
+            ..h264::Sps::default()
+        };
+        let sps_nal: &[u8] = &[0x67, 100, 0, 40];
+        let pps_nals: [&[u8]; 2] = [&[0x68, 0xEB], &[0x68, 0xCE, 0x3C]];
+        let record = avc_decoder_config(&sps, &[sps_nal], &pps_nals);
+        assert_eq!(
+            avc_parameter_sets(&record).unwrap(),
+            [sps_nal, pps_nals[0], pps_nals[1]]
+        );
+        assert_eq!(avc_parameter_sets(&record[..9]), None, "cut short");
+        assert_eq!(avc_parameter_sets(&[2, 0, 0, 0, 0xFF, 0xE0, 0]), None);
+
+        let hevc = hevc_decoder_config(
+            &h265::Sps::default(),
+            &[[0x40, 0x01, 0x0C]],
+            &[[0x42, 0x01, 0x01]],
+            &[[0x44, 0x01, 0xC1]],
+        );
+        let sets = hevc_parameter_sets(&hevc).unwrap();
+        assert_eq!(
+            sets,
+            [
+                &[0x40, 0x01, 0x0C][..],
+                &[0x42, 0x01, 0x01],
+                &[0x44, 0x01, 0xC1]
+            ]
+        );
+        assert_eq!(hevc_parameter_sets(&hevc[..30]), None);
+        assert_eq!(hevc_parameter_sets(&[]), None);
     }
 
     #[test]

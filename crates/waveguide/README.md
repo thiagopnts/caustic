@@ -77,6 +77,11 @@ async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
   live and dials again after a `Backoff` (`push`), and a single `Output`,
   such as a file (`write`). An SRT connection is both an input and an
   output.
+- Tasks that publish into a hub or read it by themselves, such as
+  `refract`'s MoQ server and clients, go in through `input` and `output` on
+  the same terms: an input task on a reactor of its own, ending soon after
+  shutdown, and an output task on the runtime that runs `run`, started
+  before the inputs and ending once its hub closes.
 - Each input runs on a reactor of its own: a thread with a single-threaded
   Tokio runtime, where its sockets, its sessions, and their chains share a
   core, with no wakeups across threads per packet. Outputs run on the
@@ -127,7 +132,8 @@ Diagnostics use `log`; applications configure the logger.
 
 Run `cargo test -p waveguide --all-features`. The SRT adapters run over
 loopback with `cargo test -p surto --features waveguide` and
-`cargo test -p libsrt-rs --features waveguide`. `make check` formats and
+`cargo test -p libsrt-rs --features waveguide`, and the MoQ ones over QUIC
+with `cargo test -p refract --features waveguide`. `make check` formats and
 tests the workspace and runs Clippy.
 
 ## License

@@ -83,6 +83,10 @@ pub struct Sps {
     pub dpb_output_delay_len: u32,
     /// `time_offset` length in bits.
     pub time_offset_len: u32,
+    /// VUI `max_num_reorder_frames`: how many frames can precede a frame in
+    /// decode order and follow it in output order. `None` without bitstream
+    /// restrictions.
+    pub max_num_reorder_frames: Option<u32>,
 }
 
 impl Sps {
@@ -220,8 +224,8 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
     Some(())
 }
 
-/// Parses the VUI fields frame rates and `pic_timing` need. Best effort: it
-/// stops at the first read that runs out of bits.
+/// Parses the VUI fields frame rates, `pic_timing`, and decode order need.
+/// Best effort: it stops at the first read that runs out of bits.
 fn parse_vui(r: &mut BitReader, sps: &mut Sps) -> Option<()> {
     if r.read_flag()? && r.read_bits(8)? == 255 {
         r.skip_bits(32)?; // sar_width, sar_height
@@ -256,6 +260,15 @@ fn parse_vui(r: &mut BitReader, sps: &mut Sps) -> Option<()> {
         r.read_bit()?; // low_delay_hrd_flag
     }
     sps.pic_struct_present = r.read_flag()?;
+    if r.read_flag()? {
+        r.read_bit()?; // motion_vectors_over_pic_boundaries_flag
+        for _ in 0..4 {
+            // max_bytes_per_pic_denom, max_bits_per_mb_denom, and the
+            // horizontal and vertical log2_max_mv_length
+            r.read_ue()?;
+        }
+        sps.max_num_reorder_frames = Some(r.read_ue()?);
+    }
     Some(())
 }
 
@@ -421,6 +434,46 @@ pub(crate) mod tests {
             Some((1280, 720))
         );
         assert_eq!(Sps::parse(&[0x67, 0x42]), None);
+    }
+
+    #[test]
+    fn bitstream_restrictions_declare_the_reorder_depth() {
+        // A baseline SPS for 320 × 240 with a VUI: timing and, maybe,
+        // bitstream restrictions.
+        let sps = |restricted: bool| {
+            let mut w = BitWriter::default();
+            w.ue(0);
+            for value in [0, 0, 0, 1] {
+                w.ue(value);
+            }
+            w.bit(0);
+            w.ue(19);
+            w.ue(14);
+            w.bits(0b100, 3); // frame_mbs_only, no 8x8 inference or cropping
+            w.bit(1); // vui_parameters_present_flag
+            w.bits(0, 4); // no aspect ratio, overscan, signal type, chroma loc
+            w.bit(1); // timing_info_present_flag
+            w.bits(1_001, 32);
+            w.bits(48_000, 32);
+            w.bit(1); // fixed_frame_rate_flag
+            w.bits(0, 3); // no NAL or VCL HRD, no pic_struct
+            w.bit(u32::from(restricted));
+            if restricted {
+                w.bit(1); // motion_vectors_over_pic_boundaries_flag
+                for value in [2, 1, 16, 16] {
+                    w.ue(value);
+                }
+                w.ue(2); // max_num_reorder_frames
+                w.ue(4); // max_dec_frame_buffering
+            }
+            let mut nal = vec![0x67, 66, 0, 30];
+            nal.extend_from_slice(&w.finish());
+            Sps::parse(&nal).unwrap()
+        };
+        let restricted = sps(true);
+        assert_eq!(restricted.max_num_reorder_frames, Some(2));
+        assert_eq!(restricted.frame_rate(), Some((48_000, 2_002)));
+        assert_eq!(sps(false).max_num_reorder_frames, None);
     }
 
     #[test]
