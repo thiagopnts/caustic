@@ -21,7 +21,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::frame::{Frame, FrameFlags};
 use crate::meta::Metadata;
-use crate::time::{FrameRate, Timestamp};
+use crate::time::{FrameRate, Timescale, Timestamp};
 
 /// The broad category of a track.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -411,6 +411,27 @@ pub struct AudioParams {
     pub sample_rate: u32,
     /// Channel count.
     pub channels: u8,
+    /// Samples per channel in each frame, when every frame has the same
+    /// number: 1024 for AAC-LC, 960 for some broadcast profiles.
+    pub frame_samples: Option<u32>,
+}
+
+impl AudioParams {
+    /// How long `samples` samples per channel last, in `scale`, rounded to
+    /// the nearest tick; `None` for a zero sample rate.
+    ///
+    /// Durations come from sample counts rather than from adding up rounded
+    /// frame lengths: 1024 samples at 44.1 kHz last 2089.8 ticks of 90 kHz.
+    pub fn sample_time(&self, samples: i64, scale: Timescale) -> Option<Timestamp> {
+        Some(Timestamp::new(samples, Timescale::new(self.sample_rate)?).rescale(scale))
+    }
+
+    /// When frame `n` of a run starting at zero is presented, in `scale`;
+    /// `None` without a constant frame length.
+    pub fn frame_time(&self, n: i64, scale: Timescale) -> Option<Timestamp> {
+        let samples = n.checked_mul(i64::from(self.frame_samples?))?;
+        self.sample_time(samples, scale)
+    }
 }
 
 /// H.264 decoder configuration.

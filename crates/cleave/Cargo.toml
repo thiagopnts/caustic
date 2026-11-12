@@ -1,0 +1,31 @@
+[package]
+name = "cleave"
+description = "Codec bitstream parsers for H.264, H.265, AV1, and AAC: parameter sets, access units, keyframes, decoder configurations, and SEI and OBU metadata."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords = ["h264", "hevc", "av1", "aac", "parser"]
+categories = ["multimedia::video", "multimedia::audio", "parser-implementations"]
+readme = "README.md"
+
+[features]
+default = []
+lumen = ["dep:lumen"]
+tracing = ["dep:tracing", "lumen?/tracing"]
+
+[dependencies]
+bytes.workspace = true
+log.workspace = true
+memchr.workspace = true
+lumen = { path = "../lumen", version = "0.1.0", optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+bdtss = { path = "../bdtss" }
+insubs = { path = "../insubs" }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

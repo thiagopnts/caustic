@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use lumen::codec::AudioParams;
 use lumen::time::{FrameRate, Timescale, Timestamp, Unwrapper};
 
 #[test]
@@ -125,4 +126,48 @@ fn unwrappers_extend_wrapping_clocks() {
     assert!(Unwrapper::new(0).is_none());
     assert!(Unwrapper::new(63).is_none());
     assert!(Unwrapper::new(62).is_some());
+}
+
+#[test]
+fn audio_frame_times_come_from_sample_counts() {
+    let params = AudioParams {
+        sample_rate: 44_100,
+        channels: 2,
+        frame_samples: Some(1_024),
+    };
+    let mpeg = Timescale::MPEG;
+    // 1024 samples at 44.1 kHz last 2089.8 ticks of 90 kHz...
+    let steps: Vec<i64> = (1..=5)
+        .map(|n| {
+            let (this, previous) =
+                (params.frame_time(n, mpeg), params.frame_time(n - 1, mpeg));
+            this.unwrap().since(previous.unwrap())
+        })
+        .collect();
+    assert_eq!(steps, [2_090, 2_090, 2_089, 2_090, 2_090]);
+    // ...yet 44,100 frames land on exactly 1,024 seconds.
+    let end = params.frame_time(44_100, mpeg).unwrap();
+    assert_eq!(end, Timestamp::new(1_024 * 90_000, mpeg));
+
+    let native = Timescale::new(44_100).unwrap();
+    assert_eq!(
+        params.frame_time(1, native).map(Timestamp::ticks),
+        Some(1_024)
+    );
+    assert_eq!(
+        params
+            .sample_time(441, Timescale::MICROS)
+            .map(Timestamp::ticks),
+        Some(10_000)
+    );
+    let variable = AudioParams {
+        frame_samples: None,
+        ..params
+    };
+    assert_eq!(variable.frame_time(1, mpeg), None);
+    let silent = AudioParams {
+        sample_rate: 0,
+        ..params
+    };
+    assert_eq!(silent.sample_time(1, mpeg), None);
 }

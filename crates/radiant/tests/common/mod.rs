@@ -48,6 +48,7 @@ pub fn aac() -> AacConfig {
         audio: AudioParams {
             sample_rate: 48_000,
             channels: 2,
+            frame_samples: Some(1_024),
         },
     }
 }

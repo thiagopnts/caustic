@@ -1,0 +1,15 @@
+Test fixtures for cleave.
+
+Generated with FFmpeg n9.0 from its synthetic sources, with no third-party
+content:
+
+  h264_5994.h264   testsrc2 176x100 at 60000/1001, 12 frames, libx264
+                   -preset ultrafast -g 6
+  hevc_2997.h265   testsrc2 160x90 at 30000/1001, 12 frames, libx265
+                   -preset ultrafast keyint=6:min-keyint=6:scenecut=0:open-gop=0
+  av1_25.obu       testsrc2 160x90 at 25 fps, 6 frames, libaom-av1
+                   -cpu-used 8 -g 3, in the low-overhead OBU format
+  aac_44100.adts   sine 440 Hz at 44100 Hz, 0.5 s, aac -b:a 64k, as ADTS
+
+h264_608_painton.h264 and h265_608_painton.h265 are copies of the insubs
+caption fixtures of the same names.

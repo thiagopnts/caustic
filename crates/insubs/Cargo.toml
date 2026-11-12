@@ -15,7 +15,7 @@ serde = ["dep:serde", "smallvec/serde"]
 tracing = ["dep:tracing"]
 
 [dependencies]
-memchr = "2"
+memchr.workspace = true
 num_enum = "0.7"
 smallvec = { version = "1", features = ["const_generics", "union"] }
 thiserror.workspace = true

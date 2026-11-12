@@ -51,7 +51,7 @@
 //! let audio = TrackId(0x101);
 //! let config = AacConfig {
 //!     audio_specific_config: Bytes::from_static(&[0x11, 0x90]),
-//!     audio: AudioParams { sample_rate: 48_000, channels: 2 },
+//!     audio: AudioParams { sample_rate: 48_000, channels: 2, frame_samples: Some(1_024) },
 //! };
 //! let mut out = Vec::new();
 //! chain.push(TrackEvent::Added(TrackInfo::new::<Aac>(audio, config, Timescale::MPEG)), &mut out);
