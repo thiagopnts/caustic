@@ -215,8 +215,8 @@ pub(crate) enum Next {
     Frame(AnyFrame),
     /// Nothing yet.
     Pending,
-    /// The track has ended and been drained.
-    Ended,
+    /// The track has ended, for this reason, and been drained.
+    Ended(End),
 }
 
 /// A track reader with its codec erased, for code that reads every track
@@ -231,8 +231,7 @@ impl<C: Codec> ErasedReader for TrackReader<C> {
             Some(delivery) => {
                 Next::Frame(C::into_any(Arc::unwrap_or_clone(delivery.frame)))
             }
-            None if self.end.is_some() => Next::Ended,
-            None => Next::Pending,
+            None => self.end.map_or(Next::Pending, Next::Ended),
         }
     }
 }

@@ -11,7 +11,7 @@ use lumen::track::{TrackEvent, TrackInfo};
 
 use crate::broadcast::BroadcastReader;
 use crate::catalog::{CatalogEntry, TrackChange, Tracks};
-use crate::track::{ErasedReader, Lag, Next};
+use crate::track::{End, ErasedReader, Lag, Next};
 
 /// How far the other tracks may run ahead of a track with nothing to
 /// deliver before the interleave goes on without it.
@@ -22,9 +22,11 @@ const MAX_DELAY: Duration = Duration::from_secs(1);
 /// consumes. See [`BroadcastReader::interleave`].
 ///
 /// It follows the catalog. A track that appears is announced with `Added`
-/// before its frames, and a track that ends is `Removed` once its frames
+/// before its frames, and a track that leaves is `Removed` once its frames
 /// are out; a track that comes back as a new generation is removed, then
-/// added again. A description that changes in place is announced again: a
+/// added again. When the broadcast ends, its tracks are removed together,
+/// once every frame is out, so a muxer never drops a track mid-stream that
+/// its source kept to the end. A description that changes in place is announced again: a
 /// new configuration right before the first frame that carries it, so the
 /// frames before keep the old one, and other changes as the catalog reports
 /// them.
@@ -66,7 +68,8 @@ struct Member {
     /// What `Added` said, once it went out. A new generation waits for the
     /// old one to drain, so its `Removed` comes first.
     told: Option<TrackInfo>,
-    ended: bool,
+    /// Why the track ended, once its reader has said so.
+    ended: Option<End>,
 }
 
 impl Member {
@@ -79,8 +82,8 @@ impl Member {
                 true
             }
             Next::Pending => false,
-            Next::Ended => {
-                self.ended = true;
+            Next::Ended(end) => {
+                self.ended = Some(end);
                 false
             }
         }
@@ -88,7 +91,12 @@ impl Member {
 
     /// Whether the track is announced and may still deliver.
     fn live(&self) -> bool {
-        self.told.is_some() && !self.ended
+        self.told.is_some() && self.ended.is_none()
+    }
+
+    /// Whether the track has ended and every frame of it is out.
+    fn drained(&self) -> bool {
+        self.ended.is_some() && self.queue.is_empty()
     }
 
     fn sparse(&self) -> bool {
@@ -150,15 +158,23 @@ impl Interleave {
         // Tracks waiting to be announced read too, so a lossless one never
         // holds its writer back while its old generation drains.
         for member in &mut self.members {
-            if !member.ended && member.queue.is_empty() {
+            if member.ended.is_none() && member.queue.is_empty() {
                 member.pull();
             }
         }
-        if let Some(index) = self
+        // A track that leaves a broadcast that goes on is removed as soon as
+        // its frames are out; those of an ended broadcast wait for every
+        // frame.
+        let leaving = self
             .members
             .iter()
-            .position(|member| member.ended && member.queue.is_empty())
-        {
+            .position(|member| member.drained() && member.ended != Some(End::Closed))
+            .or_else(|| {
+                let all =
+                    !self.members.is_empty() && self.members.iter().all(Member::drained);
+                all.then_some(0)
+            });
+        if let Some(index) = leaving {
             let member = self.members.remove(index);
             // A new generation of its id may be announced now, after it.
             self.announce();
@@ -220,7 +236,7 @@ impl Interleave {
             latest: None,
             joined: self.clock,
             told: None,
-            ended: false,
+            ended: None,
         });
     }
 
@@ -259,7 +275,7 @@ impl Interleave {
             };
             // Read on: the track waited for may have a frame now, or the
             // others may run far enough ahead of it.
-            if self.members[waiting].pull() || self.members[waiting].ended {
+            if self.members[waiting].pull() || self.members[waiting].ended.is_some() {
                 continue;
             }
             if !self.read_ahead(threshold) {
@@ -337,7 +353,7 @@ impl Interleave {
             }
             let mut read = false;
             for member in &mut self.members {
-                if !member.ended {
+                if member.ended.is_none() {
                     read |= member.pull();
                 }
             }

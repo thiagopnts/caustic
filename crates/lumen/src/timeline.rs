@@ -3,7 +3,7 @@
 //! [`Rebase`] runs as the last inline stage of an input, where it sees every
 //! track. All tracks share one offset per *epoch*, so A/V sync survives. A
 //! discontinuity opens a new epoch whose offset splices that track in right
-//! after its previous frame. A discontinuity is a track's decode time
+//! after its previous frame, decoded and presented. A discontinuity is a track's decode time
 //! stepping back or leaping ahead, or a frame flagged as one, such as the
 //! first after a reconnect. The other media tracks move to the new epoch as
 //! they cross the same discontinuity, keeping the offsets to it the source
@@ -17,10 +17,15 @@
 //!
 //! A source that breaks off and resumes, as on a reconnect, says so with
 //! [`TrackEvent::Discontinuity`]. The first frame after it opens an epoch,
-//! whichever its track, spliced after the latest frame of the timeline, and
-//! every other track joins that epoch with its next frame. So the timeline
-//! continues even when the new session's first frame belongs to a track the
-//! old one did not have.
+//! whichever its track, spliced where the timeline's media ends: it decodes
+//! a frame after each media track's latest decode, and presents a frame
+//! after its latest presentation, which reordered video holds past its
+//! decode. Every other track joins that epoch with its next frame. So the
+//! timeline continues, without a frame of the new session overlapping one of
+//! the old, even when the new session's first frame belongs to a track the
+//! old one did not have. A cue that opens the epoch knows nothing of the
+//! reorder delay of the media behind it, which may then resume a frame or
+//! two later than a media frame would have put them.
 //!
 //! Some payloads carry times of their own on the source clock, such as the
 //! splice times of SCTE-35 cues. [`Rebase::retime`] registers a hook that
@@ -65,8 +70,8 @@ pub struct Rebase {
     retimers: Vec<Retimer>,
     /// A [`TrackEvent::Discontinuity`] came: the next frame opens an epoch.
     broken: bool,
-    /// The latest rebased decode time of a media track, where a break
-    /// splices the timeline.
+    /// The latest rebased decode time of a media track, even one that has
+    /// left: a break splices the timeline after it.
     latest: Option<Timestamp>,
 }
 
@@ -93,6 +98,9 @@ struct Lane {
     epoch: usize,
     /// The previous frame's decode time, before and after rebasing.
     last: Option<(Timestamp, Timestamp)>,
+    /// The latest rebased presentation time, which reordered frames hold
+    /// past their decode times.
+    presented: Option<Timestamp>,
     /// The shortest forward step seen, in ticks: how far after its previous
     /// frame this track is spliced when it opens an epoch. The shortest, so
     /// a gap from lost frames does not stretch the splice.
@@ -150,6 +158,7 @@ impl Rebase {
             sparse: false,
             epoch: 0,
             last: None,
+            presented: None,
             step: 0,
             rejoin: false,
         });
@@ -157,12 +166,18 @@ impl Rebase {
     }
 
     /// The offset, in ticks of `source`'s timescale, for a frame of `id`
-    /// decoded at `source`.
+    /// decoded at `source` and presented at `pts`.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(level = "trace", skip_all, fields(track = id.0))
     )]
-    fn offset(&mut self, id: TrackId, source: Timestamp, flags: FrameFlags) -> i64 {
+    fn offset(
+        &mut self,
+        id: TrackId,
+        source: Timestamp,
+        pts: Timestamp,
+        flags: FrameFlags,
+    ) -> i64 {
         let scale = source.scale();
         if self.epochs.is_empty() {
             let start = Timestamp::from_duration(self.config.start, scale);
@@ -171,16 +186,24 @@ impl Rebase {
         }
         let index = self.lane(id);
         if std::mem::take(&mut self.broken) {
-            // One frame after the latest, or one tick for a sparse track,
-            // whose long steps say nothing about a frame's length.
-            let lane = &self.lanes[index];
-            let step = if lane.sparse { 1 } else { lane.step.max(1) };
-            let splice = match self.latest {
-                Some(latest) => latest.rescale(scale).add_ticks(step),
-                None => Timestamp::from_duration(self.config.start, scale),
-            };
-            self.epochs
-                .push(Timestamp::new(splice.ticks() - source.ticks(), scale));
+            // Where the media ends: a frame after each media track's latest,
+            // decoded and presented. A sparse track's long steps say nothing
+            // about a frame's length, so cues do not count.
+            let after = self
+                .latest
+                .map(|latest| latest.rescale(scale).ticks() + 1 - source.ticks());
+            let offset = self
+                .lanes
+                .iter()
+                .filter(|lane| !lane.sparse)
+                .filter_map(|lane| lane.after(source, pts))
+                .chain(after)
+                .max()
+                .unwrap_or_else(|| {
+                    Timestamp::from_duration(self.config.start, scale).ticks()
+                        - source.ticks()
+                });
+            self.epochs.push(Timestamp::new(offset, scale));
             for lane in &mut self.lanes {
                 lane.rejoin = true;
             }
@@ -195,11 +218,13 @@ impl Rebase {
         if std::mem::take(&mut lane.rejoin) {
             lane.epoch = latest;
         } else {
-            lane.place(&mut self.epochs, source, flags, max_step);
+            lane.place(&mut self.epochs, source, pts, flags, max_step);
         }
         let offset = self.epochs[lane.epoch].rescale(scale).ticks();
         let out = source.add_ticks(offset);
         lane.last = Some((source, out));
+        let presented = pts.add_ticks(offset);
+        lane.presented = Some(lane.presented.map_or(presented, |at| at.max(presented)));
         if !lane.sparse {
             self.latest = Some(self.latest.map_or(out, |latest| latest.max(out)));
         }
@@ -208,13 +233,28 @@ impl Rebase {
 }
 
 impl Lane {
-    /// Places this track's frame decoded at `source` in an epoch: the
-    /// current one, the latest when it crosses a discontinuity another track
-    /// crossed first, or a new one it opens.
+    /// The least offset, in ticks of `source`'s timescale, that has a frame
+    /// decoded at `source` and presented at `pts` come a frame after this
+    /// track's latest, both ways.
+    fn after(&self, source: Timestamp, pts: Timestamp) -> Option<i64> {
+        let scale = source.scale();
+        let (_, last) = self.last?;
+        let step = self.step.max(1);
+        let decoded = last.add_ticks(step).rescale(scale).ticks() - source.ticks();
+        let presented = self.presented.map_or(decoded, |presented| {
+            presented.add_ticks(step).rescale(scale).ticks() - pts.rescale(scale).ticks()
+        });
+        Some(decoded.max(presented))
+    }
+
+    /// Places this track's frame decoded at `source` and presented at `pts`
+    /// in an epoch: the current one, the latest when it crosses a
+    /// discontinuity another track crossed first, or a new one it opens.
     fn place(
         &mut self,
         epochs: &mut Vec<Timestamp>,
         source: Timestamp,
+        pts: Timestamp,
         flags: FrameFlags,
         max_step: i64,
     ) {
@@ -223,7 +263,7 @@ impl Lane {
             // A new track, or a sparse one, rides the current epoch.
             None => self.epoch = latest,
             Some(_) if self.sparse => self.epoch = latest,
-            Some((last_source, last_out)) => {
+            Some((last_source, _)) => {
                 let step = source.since(last_source);
                 if flags.contains(FrameFlags::DISCONTINUITY)
                     || step < 0
@@ -235,9 +275,8 @@ impl Lane {
                         );
                         self.epoch = latest;
                     } else {
-                        let splice = last_out.rescale(scale).add_ticks(self.step.max(1));
-                        epochs
-                            .push(Timestamp::new(splice.ticks() - source.ticks(), scale));
+                        let offset = self.after(source, pts).unwrap_or_default();
+                        epochs.push(Timestamp::new(offset, scale));
                         self.epoch = latest + 1;
                         log::info!(
                             "track {id}: timeline discontinuity of {step} ticks, spliced into epoch {}",
@@ -263,8 +302,8 @@ impl Stage for Rebase {
     fn push(&mut self, event: TrackEvent, out: &mut impl Emit<TrackEvent>) {
         match event {
             TrackEvent::Frame(id, mut frame) => {
-                let source = frame.dts();
-                let offset = self.offset(id, source, frame.flags());
+                let (source, pts) = (frame.dts(), frame.pts());
+                let offset = self.offset(id, source, pts, frame.flags());
                 let (pts, dts) = frame.times_mut();
                 *pts = pts.add_ticks(offset);
                 if let Some(dts) = dts {

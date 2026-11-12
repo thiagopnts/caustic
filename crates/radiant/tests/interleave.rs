@@ -58,11 +58,11 @@ fn frames_come_out_in_decode_order() {
     writer.emit(TrackEvent::frame(VIDEO, picture(66, false)));
     assert_eq!(drain(&mut interleave), ["257@21", "256@33", "257@42"]);
 
-    // The end lets everything out, in order, each track leaving once its
-    // frames are out.
+    // The end lets everything out, in order, and then the tracks leave
+    // together.
     writer.emit(TrackEvent::frame(AUDIO_1, audio(63)));
     drop(writer);
-    assert_eq!(drain(&mut interleave), ["257@63", "-257", "256@66", "-256"]);
+    assert_eq!(drain(&mut interleave), ["257@63", "256@66", "-256", "-257"]);
     assert!(matches!(now(interleave.next()), Some(None)), "ended");
 }
 

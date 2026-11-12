@@ -12,7 +12,7 @@ use lumen::time::{Timescale, Timestamp};
 use lumen::track::{TrackId, TrackInfo};
 use moq_mux::container::legacy::Wire;
 use moq_mux::container::{Kind, ts};
-use radiant::{BroadcastReader, CatalogEntry, Lag, TrackChange, TrackReader};
+use radiant::{BroadcastReader, CatalogEntry, End, Lag, TrackChange, TrackReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Sleep;
@@ -40,7 +40,8 @@ const FIRST_TRACKS: Duration = Duration::from_secs(10);
 /// listed only there, one section or PES per group.
 ///
 /// A declared track joins the catalog once its configuration is known, and
-/// a track that leaves the broadcast leaves the catalog. The first catalog
+/// a track that leaves the broadcast leaves the catalog. When the broadcast
+/// ends, the catalog finishes with every track it still had. The first catalog
 /// goes out once the broadcast's first tracks are all configured, or ten
 /// seconds after the first was declared, so it lists them together, as
 /// moq-mux's own TS import does: its TS export lays a program out from the
@@ -69,6 +70,8 @@ pub async fn publish(
     };
     let mut deadline: Option<Pin<Box<Sleep>>> = None;
     let mut changes = broadcast.tracks();
+    // The renditions of the tracks that ended with the broadcast.
+    let mut ended = Vec::new();
     loop {
         tokio::select! {
             // A track the source declares with others comes in before
@@ -95,17 +98,19 @@ pub async fn publish(
                 publisher.open();
             }
             Some(carried) = publisher.carriers.join_next(), if !publisher.carriers.is_empty() => {
-                report(carried);
+                ended.extend(report(carried));
             }
         }
     }
     while let Some(carried) = publisher.carriers.join_next().await {
-        report(carried);
+        ended.extend(report(carried));
     }
     // Readers see the catalog end, rather than drop, and the broadcast with
-    // it.
+    // it. A finished catalog keeps its renditions, so they see every track
+    // to the end.
     publisher.open();
     let finished = publisher.catalog.finish();
+    drop(ended);
     publisher.producer.close();
     Ok(finished?)
 }
@@ -118,13 +123,18 @@ async fn expiry(deadline: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
-fn report(carried: Result<Result<(), Error>, tokio::task::JoinError>) {
+/// What a carrier left: the rendition of a track that ended with the
+/// broadcast.
+fn report(
+    carried: Result<Result<Option<Out>, Error>, tokio::task::JoinError>,
+) -> Option<Out> {
     match carried {
-        Ok(Ok(())) => {}
+        Ok(Ok(ended)) => return ended,
         Ok(Err(error)) => log::warn!("a MoQ track ended early: {error}"),
         Err(error) if error.is_panic() => log::error!("a MoQ track panicked"),
         Err(_) => {}
     }
+    None
 }
 
 /// The tracks of one published broadcast.
@@ -143,7 +153,7 @@ struct Tracks {
     names: HashMap<TrackId, String>,
     /// The order of the next track, for its name.
     next: u64,
-    carriers: JoinSet<Result<(), Error>>,
+    carriers: JoinSet<Result<Option<Out>, Error>>,
 }
 
 impl Tracks {
@@ -397,33 +407,44 @@ struct Carrier {
 }
 
 impl Carrier {
-    /// Carries the track until it ends, then finishes its MoQ track, which
-    /// retires its rendition, and removes its `mpegts` entry.
-    async fn run<C: Carried>(mut self, reader: TrackReader<C>) -> Result<(), Error> {
-        let carried = self.carry(reader).await;
+    /// Carries the track until it ends, then finishes its MoQ track. A track
+    /// that leaves the broadcast retires its rendition, then its `mpegts`
+    /// entry. One that ends with the broadcast keeps both, and hands its
+    /// rendition back to go once the catalog has finished.
+    async fn run<C: Carried>(
+        mut self,
+        mut reader: TrackReader<C>,
+    ) -> Result<Option<Out>, Error> {
+        let carried = self.carry(&mut reader).await;
         let Self {
             out,
             mut catalog,
             name,
             ..
         } = self;
+        if carried.is_ok() && reader.end() == Some(End::Closed) {
+            return Ok(Some(out));
+        }
         // The rendition goes first, so it is never listed without its entry.
         drop(out);
         let removed = catalog.mutate(|catalog| {
             catalog.ext.mpegts.tracks.remove(&name);
         });
         carried?;
-        removed.map_err(Error::from)
+        removed?;
+        Ok(None)
     }
 
     /// Carries a track's frames until it ends, then finishes its MoQ track.
     async fn carry<C: Carried>(
         &mut self,
-        mut reader: TrackReader<C>,
+        reader: &mut TrackReader<C>,
     ) -> Result<(), Error> {
         if let Some(config) = reader.config() {
             self.configure(&C::params(Some(config.clone())))?;
         }
+        // A discontinuity closes the MoQ group: the next sync point opens one.
+        let mut broken = false;
         while let Some(delivery) = reader.next().await {
             let frame = &delivery.frame;
             if let Some(config) = &frame.config {
@@ -441,13 +462,18 @@ impl Carrier {
             }
             if frame.flags.contains(FrameFlags::DISCONTINUITY) {
                 self.out.discontinuity()?;
+                broken = true;
             }
+            // The broadcast's groups are the MoQ track's, but for the one a
+            // discontinuity breaks.
+            let keyframe =
+                delivery.index == 0 || (broken && frame.flags.contains(FrameFlags::KEY));
+            broken &= !keyframe;
             let written = self.out.write(moq_mux::container::Frame {
                 timestamp,
                 duration: None,
                 payload: C::wire(frame),
-                // The broadcast's groups are the MoQ track's.
-                keyframe: delivery.index == 0,
+                keyframe,
             });
             match written {
                 Ok(()) => {}

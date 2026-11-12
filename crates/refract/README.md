@@ -60,12 +60,16 @@ sessions; `publish` and `subscribe` do it for a single broadcast.
 - **Decode times.** The Legacy container carries presentation times only.
   Video decode times are rebuilt as a decoder holding the reorder depth the
   SPS declares would decode the frames, which gives back the encoder's own
-  decode times for a stream that keeps to its depth. Without a declared
+  decode times for a stream that keeps to its depth; a stream that reorders
+  less than it declares decodes up to that depth earlier. Without a declared
   depth, the depth the catalog's `jitter` spans stands in, and deeper
   reordering raises it. The publisher raises `jitter` to each video
   rendition's largest PTS − DTS, by moq-mux's convention.
 - **Lifecycle.** A track that leaves the broadcast leaves the catalog, and
-  a broadcast that ends finishes its catalog, so readers see the end. A
+  a broadcast that ends finishes its catalog with every track it still
+  had, so readers see the end rather than each track leaving. A
+  discontinuity closes the MoQ group, and the track's next sync point opens
+  the next, so audio after a reconnect goes straight through. A
   broadcast whose announcement is withdrawn is read to its end, so none of
   what it holds is lost.
 - **Runtime.** With the `waveguide` feature, `refract::waveguide` runs a

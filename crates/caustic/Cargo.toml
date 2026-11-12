@@ -1,0 +1,84 @@
+[package]
+name = "caustic"
+description = "The caustic media framework: live video in and out over SRT, MPEG-TS files, and MoQ, as typed tracks on one exact timeline."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords = ["streaming", "video", "srt", "moq", "mpeg-ts"]
+categories = ["multimedia::video", "network-programming"]
+readme = "README.md"
+
+[features]
+default = ["srt", "moq"]
+libsrt = ["dep:libsrt-rs", "libsrt-rs/waveguide"]
+moq = ["dep:refract", "refract/waveguide"]
+serde = ["bdtss/serde", "beacon/serde", "insubs/serde"]
+srt = ["dep:surto", "surto/waveguide"]
+tracing = [
+    "bdtss/tracing",
+    "beacon/tracing",
+    "cleave/tracing",
+    "insubs/tracing",
+    "libsrt-rs?/tracing",
+    "lumen/tracing",
+    "radiant/tracing",
+    "refract?/tracing",
+    "surto?/tracing",
+    "waveguide/tracing",
+]
+
+[dependencies]
+bdtss = { path = "../bdtss", version = "0.1.0", features = ["waveguide"] }
+beacon = { path = "../beacon", version = "0.1.0", features = ["lumen"] }
+cleave = { path = "../cleave", version = "0.1.0", features = ["lumen"] }
+insubs = { path = "../insubs", version = "0.1.0" }
+libsrt-rs = { path = "../libsrt-rs", version = "0.1.0", default-features = false, optional = true }
+lumen = { path = "../lumen", version = "0.1.0" }
+radiant = { path = "../radiant", version = "0.1.0" }
+refract = { path = "../refract", version = "0.1.0", optional = true }
+surto = { path = "../surto", version = "0.1.0", default-features = false, optional = true }
+waveguide = { path = "../waveguide", version = "0.1.0" }
+
+[dev-dependencies]
+log.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "srt_to_srt"
+required-features = ["srt"]
+
+[[example]]
+name = "srt_to_file"
+required-features = ["srt"]
+
+[[example]]
+name = "srt_to_moq"
+required-features = ["srt", "moq"]
+
+[[example]]
+name = "file_to_srt"
+required-features = ["srt"]
+
+[[example]]
+name = "file_to_file"
+
+[[example]]
+name = "file_to_moq"
+required-features = ["moq"]
+
+[[example]]
+name = "moq_to_srt"
+required-features = ["srt", "moq"]
+
+[[example]]
+name = "moq_to_file"
+required-features = ["moq"]
+
+[[example]]
+name = "moq_to_moq"
+required-features = ["moq"]
+
+[lints]
+workspace = true

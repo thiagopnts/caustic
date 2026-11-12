@@ -40,7 +40,8 @@ fn rebase(config: AacConfig) -> Vec<TrackEvent> {
 - `timeline`: `Rebase` gives every track of a broadcast one continuous
   timeline across discontinuities and reconnects; a source that reconnects
   emits `TrackEvent::Discontinuity`, and the timeline splices at the next
-  frame of any track. `Rebase::retime` moves times that payloads carry with
+  frame of any track, a frame after the media's latest, decoded and
+  presented, so no frame of the new session overlaps one of the old. `Rebase::retime` moves times that payloads carry with
   their frames, such as SCTE-35 splice times.
 
 ## Features

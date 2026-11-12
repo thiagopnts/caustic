@@ -107,6 +107,9 @@
 //!   data types. Off by default.
 //! - `tracing` — instrument parsing and reassembly with metadata-only spans.
 //!   Off by default.
+//! - `waveguide` — the `waveguide` module: `waveguide::Paced`, an input of
+//!   the waveguide runtime released at the pace of its PCRs, so a recording
+//!   plays out live. Implies `lumen`. Off by default.
 //!
 //! Diagnostics use [`log`]; applications configure their own logger.
 
@@ -123,6 +126,8 @@ mod packet;
 mod pes;
 mod psi;
 mod push;
+#[cfg(feature = "waveguide")]
+pub mod waveguide;
 
 pub use demuxer::{
     DataKind, Demuxer, DemuxerData, PacketSize, PacketsParser, ParseOutcome,

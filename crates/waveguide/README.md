@@ -117,7 +117,9 @@ async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
   do, leaves its hubs open. A `write` of a broadcast kept under
   `Disconnect::Keep` ends only with the hub.
 - Files are read as fast as the disk allows, and as their lossless outputs
-  take them; nothing paces them to their clock yet.
+  take them. To play one out live, as an encoder would send it, wrap it in
+  `bdtss::waveguide::Paced`, which releases a transport stream at the pace
+  of its PCRs.
 
 ## Features
 

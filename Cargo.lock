@@ -167,8 +167,10 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "waveguide",
 ]
 
 [[package]]
@@ -246,6 +248,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca79160522b4aed4a69bab673bee78d3884d44240c78c96cb04b7557d532b4dc"
 dependencies = [
  "bytes",
+]
+
+[[package]]
+name = "caustic"
+version = "0.1.0"
+dependencies = [
+ "bdtss",
+ "beacon",
+ "cleave",
+ "insubs",
+ "libsrt-rs",
+ "log",
+ "lumen",
+ "radiant",
+ "refract",
+ "surto",
+ "tokio",
+ "tracing-subscriber",
+ "waveguide",
 ]
 
 [[package]]

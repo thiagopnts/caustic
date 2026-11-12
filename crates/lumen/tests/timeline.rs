@@ -218,18 +218,68 @@ fn a_break_splices_the_timeline_at_its_first_frame_whatever_the_track() {
     assert_eq!(rebase.epochs(), 1);
 
     // The source reconnects with its clock back at zero. Its first frame,
-    // a cue, opens the epoch one tick after the latest frame, and a track
-    // the old session did not have joins it.
+    // a cue, opens the epoch where the media ends, a video frame after the
+    // latest, and a track the old session did not have joins it.
     rebase.push(TrackEvent::Discontinuity, &mut Vec::new());
     let cue = Frame::<Scte35>::new(ticks(0), Bytes::new());
-    assert_eq!(rebased(&mut rebase, TrackEvent::frame(CUES, cue)), 93_601);
+    assert_eq!(rebased(&mut rebase, TrackEvent::frame(CUES, cue)), 97_200);
     announce(&mut rebase, aac_track(AUDIO_2));
-    assert_eq!(rebased(&mut rebase, a(AUDIO_2, 0)), 93_601);
+    assert_eq!(rebased(&mut rebase, a(AUDIO_2, 0)), 97_200);
     assert_eq!(rebase.epochs(), 2);
     // The old tracks join it with their next frames, flagged or not, and
     // the timeline goes on.
-    assert_eq!(rebased(&mut rebase, v(3_600)), 97_201);
-    assert_eq!(rebased(&mut rebase, a(AUDIO_1, 1_800)), 95_401);
-    assert_eq!(rebased(&mut rebase, v(7_200)), 100_801);
+    assert_eq!(rebased(&mut rebase, v(3_600)), 100_800);
+    assert_eq!(rebased(&mut rebase, a(AUDIO_1, 1_800)), 99_000);
+    assert_eq!(rebased(&mut rebase, v(7_200)), 104_400);
     assert_eq!(rebase.epochs(), 2);
+}
+
+/// A video frame decoded at `dts` and presented at `pts`.
+fn reordered(dts: i64, pts: i64) -> TrackEvent {
+    let mut frame = Frame::<H264>::new(ticks(pts), NalUnits::default());
+    frame.dts = Some(ticks(dts));
+    TrackEvent::frame(VIDEO, frame)
+}
+
+/// Runs `event` through `rebase` and returns the rebased decode and
+/// presentation times.
+fn rebased_both(rebase: &mut Rebase, event: TrackEvent) -> (i64, i64) {
+    let mut out = Vec::new();
+    rebase.push(event, &mut out);
+    match out.pop() {
+        Some(TrackEvent::Frame(_, frame)) => (frame.dts().ticks(), frame.pts().ticks()),
+        other => panic!("expected a frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_break_resumes_after_the_latest_picture_of_reordered_video() {
+    let mut rebase = Rebase::new(RebaseConfig::default());
+    announce(&mut rebase, h264_track(VIDEO));
+    // The old session's last picture is not its last decoded one: the
+    // frame decoded second is presented last.
+    assert_eq!(
+        rebased_both(&mut rebase, reordered(0, 7_200)),
+        (90_000, 97_200)
+    );
+    assert_eq!(
+        rebased_both(&mut rebase, reordered(3_600, 14_400)),
+        (93_600, 104_400)
+    );
+    assert_eq!(
+        rebased_both(&mut rebase, reordered(7_200, 10_800)),
+        (97_200, 100_800)
+    );
+    // The new session reorders less. Decoding a frame after the old one's
+    // last decode would present its first picture with the old one's last;
+    // it waits a frame past that picture instead.
+    rebase.push(TrackEvent::Discontinuity, &mut Vec::new());
+    assert_eq!(
+        rebased_both(&mut rebase, reordered(0, 3_600)),
+        (104_400, 108_000)
+    );
+    assert_eq!(
+        rebased_both(&mut rebase, reordered(3_600, 7_200)),
+        (108_000, 111_600)
+    );
 }

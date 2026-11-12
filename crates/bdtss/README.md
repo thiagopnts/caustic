@@ -103,6 +103,27 @@ remux.push(bytes, &mut chunks);                     // whole packets per event
   frames included, but across a jump in the input's time base, which it
   marks with a `discontinuity_indicator`.
 
+With the `waveguide` feature, `waveguide::Paced` wraps any input of the
+waveguide runtime and releases its transport stream at the pace of its
+PCRs, so a recording plays out as the live feed it came from:
+
+```rust,ignore
+runtime.read("files/cam1", Paced::new(FileInput::new("cam1.ts")), demux, &hub);
+```
+
+- Each PCR falls due as long after the first as the clock between them
+  says, and the bytes from one PCR up to the next wait for it. Chunks are
+  cut at PCR packets, never copied.
+- The pace follows the first PID that carries PCRs, and another once that
+  one stops.
+- A PCR flagged as a discontinuity, or one more than a second off the last,
+  starts a new timeline where the last left off, and the 33-bit wrap
+  passes unnoticed.
+- A stream that falls more than a second behind, behind a slow lossless
+  output say, takes the clock up from there rather than rushing.
+- A stream without PCRs goes as fast as it is read. The clock is Tokio's,
+  so tests on its paused clock play out at once, in order.
+
 Run the file example with `RUST_LOG=info cargo run -p bdtss --example demux_file -- stream.ts`.
 
 ## Features
@@ -113,6 +134,8 @@ All features are opt-in:
   back.
 - `serde`: serialization for public data types.
 - `tracing`: metadata-only spans around parsing and reassembly hot paths.
+- `waveguide`: `waveguide::Paced`, TS inputs of the waveguide runtime
+  released at the pace of their PCRs. Implies `lumen`.
 
 Diagnostics use `log`; applications configure the logger. The example uses a
 tracing subscriber, defaults to `warn`, and honors `RUST_LOG`. To debug parsing:

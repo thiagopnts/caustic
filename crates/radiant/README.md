@@ -37,7 +37,9 @@ fn fan_out(events: Vec<TrackEvent>) -> Result<(BroadcastWriter, TrackReader<H264
   describes its track from then on.
 - `BroadcastReader::interleave` merges every track into one stream of track
   events in decode order, following the catalog: what a muxer such as a TS
-  output consumes. A track with nothing to deliver, as a PID a PMT declares
+  output consumes. A track that leaves is removed once its frames are out;
+  the tracks of a broadcast that ends are removed together, once every
+  frame is out. A track with nothing to deliver, as a PID a PMT declares
   can be, holds the others back only until they are `max_delay` ahead of it
   in media time.
 - `select` destructures the catalog into typed readers: tuples, `Option`,
