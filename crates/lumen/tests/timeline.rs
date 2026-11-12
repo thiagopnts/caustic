@@ -198,3 +198,38 @@ fn retimers_skip_frames_that_stay_in_place() {
     assert_eq!(rebased(&mut rebase, TrackEvent::frame(CUES, cue)), 99_000);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_break_splices_the_timeline_at_its_first_frame_whatever_the_track() {
+    let mut rebase = Rebase::new(RebaseConfig::default());
+    announce(&mut rebase, h264_track(VIDEO));
+    announce(&mut rebase, aac_track(AUDIO_1));
+    announce(
+        &mut rebase,
+        TrackInfo::new::<Scte35>(CUES, (), Timescale::MPEG),
+    );
+    // A break before any frame has nothing to splice.
+    let mut out = Vec::new();
+    rebase.push(TrackEvent::Discontinuity, &mut out);
+    assert!(matches!(out[..], [TrackEvent::Discontinuity]), "passed on");
+    assert_eq!(rebased(&mut rebase, v(900_000)), 90_000);
+    assert_eq!(rebased(&mut rebase, a(AUDIO_1, 901_800)), 91_800);
+    assert_eq!(rebased(&mut rebase, v(903_600)), 93_600);
+    assert_eq!(rebase.epochs(), 1);
+
+    // The source reconnects with its clock back at zero. Its first frame,
+    // a cue, opens the epoch one tick after the latest frame, and a track
+    // the old session did not have joins it.
+    rebase.push(TrackEvent::Discontinuity, &mut Vec::new());
+    let cue = Frame::<Scte35>::new(ticks(0), Bytes::new());
+    assert_eq!(rebased(&mut rebase, TrackEvent::frame(CUES, cue)), 93_601);
+    announce(&mut rebase, aac_track(AUDIO_2));
+    assert_eq!(rebased(&mut rebase, a(AUDIO_2, 0)), 93_601);
+    assert_eq!(rebase.epochs(), 2);
+    // The old tracks join it with their next frames, flagged or not, and
+    // the timeline goes on.
+    assert_eq!(rebased(&mut rebase, v(3_600)), 97_201);
+    assert_eq!(rebased(&mut rebase, a(AUDIO_1, 1_800)), 95_401);
+    assert_eq!(rebased(&mut rebase, v(7_200)), 100_801);
+    assert_eq!(rebase.epochs(), 2);
+}

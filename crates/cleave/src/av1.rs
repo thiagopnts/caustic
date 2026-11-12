@@ -1,9 +1,9 @@
 //! AV1: OBUs in the low-overhead bitstream format, sequence headers (profile,
 //! level, tier, bit depth, chroma, maximum frame size, timing), key frames,
 //! the codec string, and metadata OBUs carrying timecode or ITU-T T.35
-//! payloads.
+//! payloads; plus the start code format of AV1's MPEG-2 TS carriage.
 
-use crate::bits::BitReader;
+use crate::bits::{BitReader, remove_emulation_prevention};
 use crate::sei::{ClockTimestamp, counted_timestamp};
 
 /// Sequence header OBU.
@@ -403,10 +403,172 @@ fn without_trailing_bits(body: &[u8]) -> &[u8] {
     }
 }
 
+/// Converts OBUs in the start code format of AOM's "Carriage of AV1 in
+/// MPEG-2 TS" to the low-overhead format: start codes and emulation
+/// prevention bytes are removed, and every OBU gets an `obu_size`.
+///
+/// Each OBU follows a `00 00 01` start code. The carriage makes `obu_size`
+/// optional. An OBU with one ends where its size says, so bytes past it,
+/// such as the `03` that ends an escaped trailing zero, are dropped; one
+/// without runs to the next start code, less trailing zeros. OBUs with the
+/// forbidden bit set, or shorter than their size, are dropped.
+pub fn from_start_codes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let start_code = memchr::memmem::Finder::new(&[0u8, 0, 1]);
+    let Some(first) = start_code.find(data) else {
+        return out;
+    };
+    let mut rest = &data[first + 3..];
+    loop {
+        let (unit, next) = match start_code.find(rest) {
+            Some(end) => (&rest[..end], Some(&rest[end + 3..])),
+            None => (rest, None),
+        };
+        if let Some(&header) = unit.first() {
+            normalize(header, unit, &mut out);
+        }
+        match next {
+            Some(next) => rest = next,
+            None => return out,
+        }
+    }
+}
+
+/// Appends one carried OBU, starting with `header`, in the low-overhead
+/// format.
+fn normalize(header: u8, unit: &[u8], out: &mut Vec<u8>) {
+    let header_len = 1 + usize::from(header & 0x04 != 0);
+    if header & 0x80 != 0 || unit.len() < header_len {
+        log::debug!("dropping a malformed AV1 OBU from TS carriage");
+        return;
+    }
+    if header & 0x02 != 0 {
+        let obu = remove_emulation_prevention(unit);
+        match extent(&obu) {
+            Extent::Whole { len, .. } => out.extend_from_slice(&obu[..len]),
+            _ => log::debug!("dropping an AV1 OBU shorter than its size"),
+        }
+        return;
+    }
+    // Zeros before the next start code are not the OBU's: a payload ending
+    // in zeros is escaped.
+    let end = unit
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |i| i + 1);
+    let obu = remove_emulation_prevention(&unit[..end.max(header_len)]);
+    out.push(header | 0x02);
+    out.extend_from_slice(&obu[1..header_len]);
+    write_leb128(out, (obu.len() - header_len) as u64);
+    out.extend_from_slice(&obu[header_len..]);
+}
+
+/// Converts low-overhead OBUs to the start code format of AV1's MPEG-2 TS
+/// carriage: each OBU follows a `00 00 01` start code, with emulation
+/// prevention bytes inserted, and keeps its `obu_size`, as the carriage
+/// recommends. Stops at the first truncated or malformed OBU.
+pub fn to_start_codes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 64 + 16);
+    for obu in obus(data) {
+        out.extend_from_slice(&[0, 0, 1]);
+        let mut zeros = 0;
+        for &byte in obu.bytes {
+            if zeros >= 2 && byte <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(byte);
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        // A trailing zero would run into the next start code.
+        if zeros > 0 {
+            out.push(3);
+        }
+    }
+    out
+}
+
+/// Appends `value` as a minimal `leb128()`.
+fn write_leb128(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::h264::tests::BitWriter;
+
+    #[test]
+    fn start_codes_round_trip_through_the_low_overhead_format() {
+        let fixture = include_bytes!("../testdata/av1_25.obu");
+        let start_coded = to_start_codes(fixture);
+        assert!(start_coded.starts_with(&[0, 0, 1]));
+        assert!(
+            !start_coded
+                .windows(3)
+                .any(|w| w == [0, 0, 0] || w == [0, 0, 2]),
+            "no forbidden sequences"
+        );
+        assert_eq!(from_start_codes(&start_coded), fixture);
+    }
+
+    #[test]
+    fn obus_without_a_size_get_one_and_escapes_are_removed() {
+        // A metadata OBU with an extension header and no obu_size, whose
+        // payload needs escaping: 00 00 01 inside it.
+        let payload = [0x04, 0x00, 0x00, 0x01, 0xAA];
+        let mut carried = vec![0, 0, 1, (5 << 3) | 0x04, 0x28];
+        carried.extend_from_slice(&[0x04, 0x00, 0x00, 0x03, 0x01, 0xAA]);
+        // A temporal delimiter with a size of zero.
+        carried.extend_from_slice(&[0, 0, 1, 0x12, 0x00]);
+
+        let mut want = vec![(5 << 3) | 0x06, 0x28, payload.len() as u8];
+        want.extend_from_slice(&payload);
+        want.extend_from_slice(&[0x12, 0x00]);
+        assert_eq!(from_start_codes(&carried), want);
+        assert_eq!(from_start_codes(&to_start_codes(&want)), want);
+    }
+
+    #[test]
+    fn trailing_zeros_are_escaped_and_sizes_cut_what_follows() {
+        // A padding OBU whose payload ends in zeros.
+        let obu = [(15 << 3) | 0x02, 3, 0xAB, 0x00, 0x00];
+        let carried = to_start_codes(&obu);
+        assert_eq!(carried, [0, 0, 1, 0x7A, 3, 0xAB, 0x00, 0x00, 0x03]);
+        assert_eq!(from_start_codes(&carried), obu);
+        let single = [(15 << 3) | 0x02, 2, 0xAB, 0x00];
+        assert_eq!(from_start_codes(&to_start_codes(&single)), single);
+    }
+
+    #[test]
+    fn malformed_carried_obus_are_dropped() {
+        // The forbidden bit, then an OBU shorter than its size.
+        let carried = [
+            0, 0, 1, 0x80, 0x01, 0, 0, 1, 0x7A, 9, 0xAB, 0, 0, 1, 0x12, 0x00,
+        ];
+        assert_eq!(from_start_codes(&carried), [0x12, 0x00]);
+        assert!(from_start_codes(&[]).is_empty());
+    }
+
+    #[test]
+    fn leb128_encodings_are_minimal() {
+        for (value, bytes) in [(0, &[0x00][..]), (127, &[0x7F]), (128, &[0x80, 0x01])] {
+            let mut out = Vec::new();
+            write_leb128(&mut out, value);
+            assert_eq!(out, bytes);
+            assert!(
+                matches!(leb128(&out), Leb128::Value(v, n) if v == value && n == out.len())
+            );
+        }
+    }
 
     #[test]
     fn obus_carry_their_size_and_extension() {

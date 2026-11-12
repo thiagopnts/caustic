@@ -50,8 +50,12 @@ dependencies = [
 name = "bdtss"
 version = "0.1.0"
 dependencies = [
+ "beacon",
  "bytes",
+ "cleave",
  "log",
+ "lumen",
+ "memchr",
  "serde",
  "serde_json",
  "thiserror",

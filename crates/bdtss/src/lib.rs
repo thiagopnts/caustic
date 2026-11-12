@@ -1,17 +1,27 @@
 //! A small, allocation-conscious **MPEG-TS (transport stream) demuxer**.
 //!
 //! `bdtss` turns a byte stream of 188-byte transport packets into parsed units:
-//! the Program Association Table (PAT), Program Map Tables (PMT), and
-//! reassembled PES packets with their PTS/DTS timestamps. It handles the
-//! continuity-counter reassembly, PSI section assembly with CRC verification,
-//! and PES depacketization that a real receiver needs.
+//! the Program Association Table (PAT), Program Map Tables (PMT), private
+//! sections such as SCTE-35 cues, and reassembled PES packets with their
+//! PTS/DTS timestamps. It handles the continuity-counter reassembly, PSI
+//! section assembly with CRC verification, and PES depacketization that a real
+//! receiver needs.
 //!
-//! # Demuxing a stream
+//! # Pushing bytes
 //!
-//! The [`Demuxer`] is an [`Iterator`] over [`DemuxerData`]. Each item is a
-//! [`DataKind::Pat`], [`DataKind::Pmt`], or [`DataKind::Pes`], tagged with the
-//! PID it arrived on. Malformed packets and sections are skipped silently;
-//! only an underlying reader error surfaces, as `Some(Err(_))`.
+//! [`PushDemuxer`] is the sans-I/O core: push [`Bytes`] chunks of any size
+//! as they arrive, from a socket or a file, and units come out of a callback.
+//! Packets are zero-copy slices of the chunks, so a unit that fits in one
+//! packet is never copied.
+//!
+//! # Demuxing a reader
+//!
+//! The [`Demuxer`] is an [`Iterator`] over [`DemuxerData`] read from any
+//! [`Read`](std::io::Read) source, through a [`PushDemuxer`]. Each item is a
+//! [`DataKind::Pat`], [`DataKind::Pmt`], [`DataKind::Section`], or
+//! [`DataKind::Pes`], tagged with the PID it arrived on. Malformed packets and
+//! sections are skipped silently; only an underlying reader error surfaces,
+//! as `Some(Err(_))`.
 //!
 //! ```no_run
 //! use bdtss::{Demuxer, DataKind, StreamType};
@@ -81,6 +91,9 @@
 //!
 //! # Crate features
 //!
+//! - `lumen` — the `framing` module: `framing::TsDemux`, the stage from
+//!   transport stream bytes to the track events of one program, with cleave's
+//!   parsers per stream. Off by default.
 //! - `serde` — derive `serde::Serialize` / `serde::Deserialize` for all public
 //!   data types. Off by default.
 //! - `tracing` — instrument parsing and reassembly with metadata-only spans.
@@ -94,9 +107,12 @@ mod accumulator;
 mod crc;
 mod demuxer;
 mod error;
+#[cfg(feature = "lumen")]
+pub mod framing;
 mod packet;
 mod pes;
 mod psi;
+mod push;
 
 pub use demuxer::{
     DataKind, Demuxer, DemuxerData, PacketSize, PacketsParser, ParseOutcome,
@@ -109,5 +125,6 @@ pub use psi::{
     ElementaryStream, PID_PAT, Pat, PatProgram, Pmt, StreamType, parse_pat_section,
     parse_pmt_section,
 };
+pub use push::PushDemuxer;
 
 pub use bytes::Bytes;

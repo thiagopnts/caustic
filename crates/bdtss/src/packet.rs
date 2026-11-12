@@ -43,29 +43,39 @@ pub struct Packet {
     pub payload: Bytes,
 }
 
+/// The PID of null packets, which carry nothing.
+pub(crate) const NULL_PID: u16 = 0x1FFF;
+
 /// Parses one 188-byte transport packet.
 ///
 /// `buf` must be exactly [`TS_PACKET_SIZE`] bytes and begin with the
 /// [`SYNC_BYTE`]; otherwise a [`ParseError`] is returned. The payload is a
-/// zero-copy [`Bytes`] slice into a freshly allocated copy of the packet's
-/// payload region.
+/// copy; [`PushDemuxer`](crate::PushDemuxer) slices payloads out of its input
+/// instead.
 ///
-/// This never panics, for any 188-byte input.
+/// This never panics, for any input.
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(level = "trace", skip_all, fields(bytes = buf.len()))
 )]
 pub fn parse_packet(buf: &[u8]) -> Result<Packet, ParseError> {
-    if buf.len() != TS_PACKET_SIZE {
-        return Err(ParseError::PacketSize {
-            got: buf.len(),
-            expected: TS_PACKET_SIZE,
-        });
-    }
-    if buf[0] != SYNC_BYTE {
-        return Err(ParseError::SyncByte(buf[0]));
-    }
+    check_size(buf)?;
+    parse(Bytes::copy_from_slice(buf))
+}
 
+/// Parses one transport packet whose payload stays a slice of `packet`.
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(
+        name = "parse_packet",
+        level = "trace",
+        skip_all,
+        fields(bytes = packet.len())
+    )
+)]
+pub(crate) fn parse(packet: Bytes) -> Result<Packet, ParseError> {
+    check_size(&packet)?;
+    let buf = &packet[..];
     let mut header = PacketHeader {
         transport_error: buf[1] & 0x80 != 0,
         payload_unit_start: buf[1] & 0x40 != 0,
@@ -77,9 +87,8 @@ pub fn parse_packet(buf: &[u8]) -> Result<Packet, ParseError> {
     };
 
     let mut offset = 4usize;
-
     if header.has_adaptation_field {
-        let af_len = buf[offset] as usize;
+        let af_len = usize::from(buf[offset]);
         // The adaptation field's first byte carries the discontinuity flag.
         if af_len > 0 {
             header.discontinuity = buf[offset + 1] & 0x80 != 0;
@@ -90,12 +99,24 @@ pub fn parse_packet(buf: &[u8]) -> Result<Packet, ParseError> {
     }
 
     let payload = if header.has_payload && offset < TS_PACKET_SIZE {
-        Bytes::copy_from_slice(&buf[offset..])
+        packet.slice(offset..)
     } else {
         Bytes::new()
     };
-
     Ok(Packet { header, payload })
+}
+
+fn check_size(buf: &[u8]) -> Result<(), ParseError> {
+    if buf.len() != TS_PACKET_SIZE {
+        return Err(ParseError::PacketSize {
+            got: buf.len(),
+            expected: TS_PACKET_SIZE,
+        });
+    }
+    if buf[0] != SYNC_BYTE {
+        return Err(ParseError::SyncByte(buf[0]));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

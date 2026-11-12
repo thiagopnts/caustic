@@ -23,8 +23,8 @@
 //! - **Flags.** `KEY` marks an IDR or IRAP picture, an H.264 I slice with a
 //!   recovery point SEI, an AV1 key frame once a sequence header is known,
 //!   and every audio frame. `DISCARDABLE` marks pictures nothing references.
-//!   A chunk's `DISCONTINUITY` and `CORRUPT` flags pass to the frame its
-//!   timestamps go to.
+//!   A chunk's `DISCONTINUITY` passes to the frame its timestamps go to,
+//!   and its `CORRUPT` to every frame that begins in it.
 //! - **Configuration.** `frame.config` carries a configuration on the first
 //!   keyframe that has one, and again when the parameter sets, the sequence
 //!   header, or the ADTS format change.
@@ -84,8 +84,9 @@ pub struct Chunk {
     pub pts: Option<Timestamp>,
     /// The decode timestamp of that frame, when it differs from `pts`.
     pub dts: Option<Timestamp>,
-    /// `DISCONTINUITY` and `CORRUPT` pass to the frame `pts` goes to; other
-    /// flags are the parser's to set.
+    /// `DISCONTINUITY` passes to the frame `pts` goes to, and `CORRUPT` to
+    /// every frame that begins in the chunk; other flags are the parser's to
+    /// set.
     pub flags: FrameFlags,
     /// Whether the data ends where a frame ends, as a PES packet does when the
     /// next one starts with an access unit. The parser then emits the frame
@@ -182,6 +183,9 @@ struct Clock {
     pending: Option<Timing>,
     /// Chunk flags, until a frame takes them.
     flags: FrameFlags,
+    /// The latest chunk a frame began in is damaged, so every frame that
+    /// begins in it may be.
+    damaged: bool,
     /// The last stamped frame.
     base: Option<Timing>,
     /// Frames, or samples, since `base`.
@@ -197,11 +201,10 @@ impl Clock {
                 dts: chunk.dts.filter(|&dts| dts != pts),
             });
         }
-        for flag in [FrameFlags::DISCONTINUITY, FrameFlags::CORRUPT] {
-            if chunk.flags.contains(flag) {
-                self.flags |= flag;
-            }
+        if chunk.flags.contains(FrameFlags::DISCONTINUITY) {
+            self.flags |= FrameFlags::DISCONTINUITY;
         }
+        self.damaged = chunk.flags.contains(FrameFlags::CORRUPT);
     }
 
     /// Times the next frame, `length` units long, where `offset` converts
@@ -230,7 +233,11 @@ impl Clock {
             }
         };
         self.since = self.since.saturating_add(length);
-        (timing, std::mem::take(&mut self.flags))
+        let mut flags = std::mem::take(&mut self.flags);
+        if self.damaged {
+            flags |= FrameFlags::CORRUPT;
+        }
+        (timing, flags)
     }
 
     /// Times the next video frame at `rate`.

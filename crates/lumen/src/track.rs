@@ -31,7 +31,8 @@ pub struct TrackInfo {
     pub timescale: Timescale,
     /// The track this one was extracted from.
     pub parent: Option<TrackId>,
-    /// BCP 47 language tag.
+    /// The language: a BCP 47 tag, or the ISO 639-2 code a TS source
+    /// declares (`eng`, where BCP 47 has `en`).
     pub language: Option<String>,
 }
 
@@ -108,6 +109,10 @@ pub enum TrackEvent {
     Removed(TrackId),
     /// A frame of a track.
     Frame(TrackId, AnyFrame),
+    /// The source broke off and resumed, as after a reconnect: every
+    /// track's timeline may jump before its next frame, including tracks
+    /// that only appear afterwards.
+    Discontinuity,
 }
 
 impl TrackEvent {

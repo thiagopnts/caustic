@@ -1,11 +1,20 @@
-//! Per-PID packet buffering and the continuity-counter reassembly state machine.
+//! Per-PID reassembly: continuity counters, unit boundaries, and which PIDs
+//! carry tables, private sections, or PES packets.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::{Bytes, BytesMut};
 
-use crate::packet::Packet;
+use crate::demuxer::{DataKind, DemuxerData};
+use crate::packet::{Packet, PacketHeader};
 use crate::psi::PID_PAT;
+
+/// The largest PES packet reassembled. Anything bigger is dropped, so a PID
+/// that never starts a new unit cannot grow without bound.
+const MAX_PES_BYTES: usize = 64 << 20;
+/// The largest run of sections reassembled; a section spans at most 4,096
+/// bytes.
+const MAX_SECTION_BYTES: usize = 16 << 10;
 
 /// Concatenates the payloads of a packet group into one contiguous buffer.
 ///
@@ -31,40 +40,109 @@ pub(crate) fn concat_payloads(packets: &[Packet]) -> Bytes {
     }
 }
 
-/// Tracks which PIDs carry PMT sections (discovered from the PAT).
+/// What a PID carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PidKind {
+    /// The PAT, or a PMT the PAT announced.
+    Table,
+    /// Private sections, such as SCTE-35 cues, on a PID a PMT declared.
+    Sections,
+    /// PES packets.
+    Pes,
+}
+
+/// Which PIDs carry tables and sections, as the PAT and PMTs declare them.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ProgramMap {
-    pmt_pids: HashSet<u16>,
+    pmt_pids: BTreeSet<u16>,
+    /// Each program's streams, `(pid, stream_type)`, from its latest PMT.
+    programs: HashMap<u16, Vec<(u16, u8)>>,
 }
 
 impl ProgramMap {
-    pub(crate) fn add_pmt_pid(&mut self, pid: u16) {
-        self.pmt_pids.insert(pid);
-    }
-
-    /// Whether `pid` carries PSI (the PAT PID, or a PID announced as a PMT).
-    pub(crate) fn is_psi_pid(&self, pid: u16) -> bool {
-        pid == PID_PAT || self.pmt_pids.contains(&pid)
-    }
-}
-
-/// Buffers packets for a single PID until a flush is triggered.
-#[derive(Debug)]
-struct PacketAccumulator {
-    pid: u16,
-    packets: Vec<Packet>,
-}
-
-impl PacketAccumulator {
-    fn new(pid: u16) -> Self {
-        Self {
-            pid,
-            packets: Vec::new(),
+    pub(crate) fn kind(&self, pid: u16) -> PidKind {
+        if pid == PID_PAT || self.pmt_pids.contains(&pid) {
+            return PidKind::Table;
+        }
+        let sections = self
+            .programs
+            .values()
+            .flatten()
+            .any(|&(stream, stream_type)| stream == pid && carries_sections(stream_type));
+        if sections {
+            PidKind::Sections
+        } else {
+            PidKind::Pes
         }
     }
 
-    /// Feeds one packet. Returns a completed packet group when a flush triggers
-    /// (a new payload-unit start, or a complete PSI section), else `None`.
+    /// The PMT PIDs announced so far, ascending.
+    pub(crate) fn pmt_pids(&self) -> Vec<u16> {
+        self.pmt_pids.iter().copied().collect()
+    }
+
+    /// Learns PMT PIDs from a PAT and streams from a PMT, returning the PIDs
+    /// a new PMT version drops or changes the stream type of: their open
+    /// units belong to the old version.
+    pub(crate) fn learn(&mut self, data: &DemuxerData) -> Vec<u16> {
+        match &data.kind {
+            DataKind::Pat(pat) => {
+                self.pmt_pids
+                    .extend(pat.programs.iter().map(|program| program.pmt_pid));
+                Vec::new()
+            }
+            DataKind::Pmt(pmt) => {
+                let streams: Vec<(u16, u8)> = pmt
+                    .elementary_streams
+                    .iter()
+                    .map(|es| (es.pid, es.stream_type.raw()))
+                    .collect();
+                let old = self.programs.insert(pmt.program_number, streams);
+                let new = &self.programs[&pmt.program_number];
+                old.into_iter()
+                    .flatten()
+                    .filter(|stream| !new.contains(stream))
+                    .map(|(pid, _)| pid)
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whether streams of `stream_type` are carried in sections rather than PES
+/// packets: ISO/IEC 13818-1 private sections, and SCTE-35.
+fn carries_sections(stream_type: u8) -> bool {
+    matches!(stream_type, 0x05 | 0x86)
+}
+
+/// One reassembled unit: a PES packet, or a run of sections.
+#[derive(Debug)]
+pub(crate) struct Unit {
+    pub(crate) pid: u16,
+    pub(crate) packets: Vec<Packet>,
+    /// Packets were lost inside the unit.
+    pub(crate) corrupt: bool,
+    /// A `discontinuity_indicator` came with the unit.
+    pub(crate) discontinuity: bool,
+}
+
+/// Reassembly state for one PID.
+#[derive(Debug, Default)]
+struct Accumulator {
+    packets: Vec<Packet>,
+    bytes: usize,
+    corrupt: bool,
+    discontinuity: bool,
+    /// A `discontinuity_indicator` seen while no unit was open, for the next.
+    pending_discontinuity: bool,
+    /// The continuity counter of the last payload packet.
+    last_cc: Option<u8>,
+}
+
+impl Accumulator {
+    /// Feeds one packet, emitting the units it completes: the previous one on
+    /// a unit start, and for sections, the current one once whole.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -72,146 +150,218 @@ impl PacketAccumulator {
             level = "trace",
             skip_all,
             fields(
-                pid = self.pid,
+                pid = packet.header.pid,
                 continuity_counter = packet.header.continuity_counter,
                 payload_bytes = packet.payload.len(),
                 buffered_packets = self.packets.len()
             )
         )
     )]
-    fn add(&mut self, packet: Packet, program_map: &ProgramMap) -> Option<Vec<Packet>> {
-        if packet.header.transport_error {
-            self.packets.clear();
-            return None;
+    fn add(&mut self, packet: Packet, kind: PidKind, out: &mut impl FnMut(Unit)) {
+        let header = packet.header;
+        // Packets without a payload do not advance the continuity counter.
+        if !header.has_payload {
+            self.pending_discontinuity |= header.discontinuity;
+            return;
         }
 
-        // Adaptation-only packets do not advance the continuity counter.
-        if !packet.header.has_payload {
-            return None;
-        }
-
-        if !packet.header.discontinuity
-            && let Some(previous) = self.packets.last()
+        if !header.discontinuity
+            && let Some(last) = self.last_cc
         {
-            let prev = previous.header.continuity_counter;
-            let expected = (prev + 1) & 0x0F;
-            if packet.header.continuity_counter != expected {
-                if packet.header.continuity_counter == prev {
-                    return None; // exact duplicate: drop, buffer unchanged
-                }
+            if header.continuity_counter == last {
+                return; // a duplicate, which a multiplexer may send once
+            }
+            if header.continuity_counter != (last + 1) & 0x0F {
                 log::trace!(
-                    "continuity discontinuity on pid {}: expected {expected}, got {}",
-                    self.pid,
-                    packet.header.continuity_counter
+                    "continuity gap on pid {}: expected {}, got {}",
+                    header.pid,
+                    (last + 1) & 0x0F,
+                    header.continuity_counter
                 );
-                self.packets.clear(); // unsignalled discontinuity: discard buffer
+                match kind {
+                    // What arrived is kept; the unit says it is damaged.
+                    PidKind::Pes => self.corrupt |= !self.packets.is_empty(),
+                    // A section with a hole fails its CRC anyway.
+                    PidKind::Table | PidKind::Sections => self.clear(),
+                }
             }
         }
+        self.last_cc = Some(header.continuity_counter);
 
-        let mut flushed = None;
-        if packet.header.payload_unit_start && !self.packets.is_empty() {
-            flushed = Some(std::mem::take(&mut self.packets));
+        let discontinuity =
+            header.discontinuity || std::mem::take(&mut self.pending_discontinuity);
+        if header.payload_unit_start {
+            if !self.packets.is_empty() {
+                if kind != PidKind::Pes
+                    && let Some(tail) = pointer_tail(&packet)
+                {
+                    // The bytes before pointer_field's target finish the
+                    // previous section.
+                    self.append(Packet {
+                        header: PacketHeader {
+                            payload_unit_start: false,
+                            ..header
+                        },
+                        payload: tail,
+                    });
+                }
+                out(self.take(header.pid));
+            }
+            self.discontinuity = discontinuity;
+        } else if self.packets.is_empty() {
+            // The rest of a unit whose start was lost.
+            self.pending_discontinuity |= discontinuity;
+            return;
+        } else {
+            self.discontinuity |= discontinuity;
         }
 
-        self.packets.push(packet);
-
-        // A payload-unit start may already have flushed the previous group;
-        // return that group before checking whether the new one is complete.
-        if flushed.is_none()
-            && program_map.is_psi_pid(self.pid)
-            && is_psi_complete(&self.packets)
-        {
-            flushed = Some(std::mem::take(&mut self.packets));
+        self.append(packet);
+        let limit = match kind {
+            PidKind::Pes => MAX_PES_BYTES,
+            PidKind::Table | PidKind::Sections => MAX_SECTION_BYTES,
+        };
+        if self.bytes > limit {
+            log::warn!(
+                "dropping a unit of {} bytes on pid {} past the {limit}-byte limit",
+                self.bytes,
+                header.pid
+            );
+            self.clear();
+            return;
         }
-
-        flushed
+        let complete = match kind {
+            PidKind::Pes => self.pes_length().is_some_and(|length| self.bytes >= length),
+            PidKind::Table | PidKind::Sections => {
+                sections_complete(&self.packets, kind == PidKind::Table)
+            }
+        };
+        if complete {
+            out(self.take(header.pid));
+        }
     }
 
-    /// Returns and clears any buffered packets (used at end-of-stream).
-    fn flush(&mut self) -> Option<Vec<Packet>> {
-        if self.packets.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.packets))
+    /// The length of the open PES, header included, when its
+    /// `PES_packet_length` declares one; video's is usually left at zero.
+    fn pes_length(&self) -> Option<usize> {
+        let [0, 0, 1, _, high, low, ..] = self.packets.first()?.payload[..] else {
+            return None;
+        };
+        let length = usize::from(u16::from_be_bytes([high, low]));
+        (length > 0).then_some(6 + length)
+    }
+
+    fn append(&mut self, packet: Packet) {
+        self.bytes += packet.payload.len();
+        self.packets.push(packet);
+    }
+
+    /// The open unit, which is then closed.
+    fn take(&mut self, pid: u16) -> Unit {
+        self.bytes = 0;
+        Unit {
+            pid,
+            packets: std::mem::take(&mut self.packets),
+            corrupt: std::mem::take(&mut self.corrupt),
+            discontinuity: std::mem::take(&mut self.discontinuity),
         }
+    }
+
+    /// Drops the open unit, keeping its discontinuity for the next.
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+        self.corrupt = false;
+        self.pending_discontinuity |= std::mem::take(&mut self.discontinuity);
     }
 }
 
-/// Whether the buffered packets contain at least one complete PSI section.
-fn is_psi_complete(packets: &[Packet]) -> bool {
-    let payload = concat_payloads(packets);
-    if payload.is_empty() {
-        return false;
-    }
+/// The bytes of a unit-starting PSI packet before the section its
+/// `pointer_field` points to: the end of the previous section, if any.
+fn pointer_tail(packet: &Packet) -> Option<Bytes> {
+    let pointer = usize::from(*packet.payload.first()?);
+    let end = (1 + pointer).min(packet.payload.len());
+    (end > 1).then(|| packet.payload.slice(1..end))
+}
 
-    let pointer_field = payload[0] as usize;
-    let mut offset = 1 + pointer_field;
+/// Whether the buffered packets hold only whole sections, so the unit can be
+/// parsed now.
+///
+/// Sections end at stuffing (`0xFF`). For the PAT and PMTs (`tables`), whose
+/// `section_syntax_indicator` is always set, a clear bit also ends them:
+/// some multiplexers pad with zeros.
+fn sections_complete(packets: &[Packet], tables: bool) -> bool {
+    let payload = concat_payloads(packets);
+    let Some(&pointer) = payload.first() else {
+        return false;
+    };
+    let mut offset = 1 + usize::from(pointer);
     if offset >= payload.len() {
         return false;
     }
-
     while offset < payload.len() {
         if payload[offset] == 0xFF {
-            return true; // stuffing bytes: section is complete
+            return true;
         }
         if offset + 3 > payload.len() {
-            return false; // can't read the section header yet
+            return false; // the section header is still to come
         }
-        // section_syntax_indicator must be set for PAT/PMT; a clear bit marks
-        // zero padding, which we treat as a complete boundary.
-        if payload[offset + 1] & 0x80 == 0 {
+        if tables && payload[offset + 1] & 0x80 == 0 {
             return true;
         }
         let section_length = (usize::from(payload[offset + 1] & 0x0F) << 8)
             | usize::from(payload[offset + 2]);
-        let needed = 3 + section_length;
-        if offset + needed > payload.len() {
-            return false; // section continues into packets we don't have yet
+        if offset + 3 + section_length > payload.len() {
+            return false; // the section continues in packets to come
         }
-        offset += needed;
+        offset += 3 + section_length;
     }
     true
 }
 
-/// Manages one [`PacketAccumulator`] per PID.
-///
-/// Backed by a `BTreeMap` so [`dump`](PacketPool::dump) yields groups in
-/// ascending PID order — guaranteeing the PAT (PID 0) is processed before any
-/// PMT PID during an end-of-stream drain.
+/// One [`Accumulator`] per PID.
 #[derive(Debug, Default)]
-pub(crate) struct PacketPool {
-    accumulators: BTreeMap<u16, PacketAccumulator>,
+pub(crate) struct Accumulators {
+    accumulators: BTreeMap<u16, Accumulator>,
 }
 
-impl PacketPool {
+impl Accumulators {
     pub(crate) fn add(
         &mut self,
         packet: Packet,
-        program_map: &ProgramMap,
-    ) -> Option<Vec<Packet>> {
-        let pid = packet.header.pid;
+        kind: PidKind,
+        out: &mut impl FnMut(Unit),
+    ) {
         self.accumulators
-            .entry(pid)
-            .or_insert_with(|| PacketAccumulator::new(pid))
-            .add(packet, program_map)
+            .entry(packet.header.pid)
+            .or_default()
+            .add(packet, kind, out);
     }
 
-    /// Flushes every accumulator, in ascending PID order, skipping empty ones.
-    pub(crate) fn dump(&mut self) -> Vec<Vec<Packet>> {
-        self.accumulators
-            .values_mut()
-            .filter_map(PacketAccumulator::flush)
+    /// The open unit of `pid`, if any, which is then closed.
+    pub(crate) fn take(&mut self, pid: u16) -> Option<Unit> {
+        let accumulator = self.accumulators.get_mut(&pid)?;
+        (!accumulator.packets.is_empty()).then(|| accumulator.take(pid))
+    }
+
+    /// Every PID with an open unit, ascending.
+    pub(crate) fn open(&self) -> Vec<u16> {
+        let open = self.accumulators.iter();
+        open.filter(|(_, accumulator)| !accumulator.packets.is_empty())
+            .map(|(&pid, _)| pid)
             .collect()
+    }
+
+    /// Forgets every PID's state, as after a reconnect.
+    pub(crate) fn clear(&mut self) {
+        self.accumulators.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{Packet, PacketHeader};
-    use bytes::Bytes;
 
-    /// Builds a packet with the given header bits and a 1-byte payload.
     fn pkt(pid: u16, cc: u8, pusi: bool, payload: &[u8]) -> Packet {
         Packet {
             header: PacketHeader {
@@ -227,220 +377,220 @@ mod tests {
         }
     }
 
-    fn empty_map() -> ProgramMap {
-        ProgramMap::default()
+    /// Feeds `packets` to one accumulator, returning the units completed.
+    fn feed(kind: PidKind, packets: impl IntoIterator<Item = Packet>) -> Vec<Unit> {
+        let mut accumulator = Accumulator::default();
+        let mut units = Vec::new();
+        for packet in packets {
+            accumulator.add(packet, kind, &mut |unit| units.push(unit));
+        }
+        units
+    }
+
+    fn payloads(unit: &Unit) -> Vec<u8> {
+        concat_payloads(&unit.packets).to_vec()
     }
 
     #[test]
-    fn pusi_flush() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        assert!(acc.add(pkt(0x100, 0, true, &[0x01]), &pm).is_none());
-        assert!(acc.add(pkt(0x100, 1, false, &[0x02]), &pm).is_none());
-        let flushed = acc.add(pkt(0x100, 2, true, &[0x03]), &pm).unwrap();
-        assert_eq!(flushed.len(), 2);
+    fn a_unit_start_closes_the_previous_unit() {
+        let units = feed(
+            PidKind::Pes,
+            [
+                pkt(0x100, 0, true, &[1]),
+                pkt(0x100, 1, false, &[2]),
+                pkt(0x100, 2, true, &[3]),
+            ],
+        );
+        assert_eq!(units.len(), 1);
+        assert_eq!(payloads(&units[0]), [1, 2]);
+        assert!(!units[0].corrupt);
     }
 
     #[test]
-    fn cc_discontinuity_discards_buffer() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        acc.add(pkt(0x100, 1, false, &[0x02]), &pm);
-        // CC jumps 1 -> 5 (unsignalled): buffer discarded, this packet kept.
-        acc.add(pkt(0x100, 5, false, &[0x03]), &pm);
-        let flushed = acc.add(pkt(0x100, 6, true, &[0x04]), &pm).unwrap();
+    fn a_continuity_gap_marks_a_pes_corrupt_and_keeps_what_arrived() {
+        let units = feed(
+            PidKind::Pes,
+            [
+                pkt(0x100, 0, true, &[1]),
+                pkt(0x100, 1, false, &[2]),
+                pkt(0x100, 5, false, &[3]), // 2 to 4 were lost
+                pkt(0x100, 6, true, &[4]),
+                pkt(0x100, 7, true, &[5]),
+            ],
+        );
+        assert_eq!(payloads(&units[0]), [1, 2, 3]);
+        assert!(units[0].corrupt);
+        assert!(!units[1].corrupt, "the next unit starts clean");
+    }
+
+    #[test]
+    fn a_continuity_gap_drops_a_partial_section() {
+        let mut first = vec![0x00, 0x00, 0x80, 0x0A]; // a 10-byte section
+        first.extend([0xAB; 4]);
+        let units = feed(
+            PidKind::Table,
+            [
+                pkt(0, 0, true, &first),
+                pkt(0, 2, false, &[0xAB; 6]), // 1 was lost
+            ],
+        );
+        assert!(units.is_empty());
+    }
+
+    #[test]
+    fn duplicates_are_dropped_once_in_sequence() {
+        let units = feed(
+            PidKind::Pes,
+            [
+                pkt(0x100, 3, true, &[1]),
+                pkt(0x100, 3, false, &[1]), // duplicate
+                pkt(0x100, 4, false, &[2]),
+                pkt(0x100, 5, true, &[3]),
+            ],
+        );
+        assert_eq!(payloads(&units[0]), [1, 2]);
+        assert!(!units[0].corrupt);
+    }
+
+    #[test]
+    fn the_rest_of_a_unit_whose_start_was_lost_is_dropped() {
+        let units = feed(
+            PidKind::Pes,
+            [
+                pkt(0x100, 0, false, &[9]),
+                pkt(0x100, 1, true, &[1]),
+                pkt(0x100, 2, true, &[2]),
+            ],
+        );
+        assert_eq!(units.len(), 1);
+        assert_eq!(payloads(&units[0]), [1]);
+    }
+
+    #[test]
+    fn continuity_wraps_and_a_signalled_jump_is_not_a_gap() {
+        let mut jump = pkt(0x100, 9, false, &[3]);
+        jump.header.discontinuity = true;
+        let units = feed(
+            PidKind::Pes,
+            [
+                pkt(0x100, 15, true, &[1]),
+                pkt(0x100, 0, false, &[2]),
+                jump,
+                pkt(0x100, 10, true, &[4]),
+            ],
+        );
+        assert_eq!(payloads(&units[0]), [1, 2, 3]);
+        assert!(!units[0].corrupt);
+        assert!(units[0].discontinuity);
+    }
+
+    #[test]
+    fn a_discontinuity_without_payload_flags_the_next_unit() {
+        let mut flag = pkt(0x100, 0, false, &[]);
+        flag.header.has_payload = false;
+        flag.header.has_adaptation_field = true;
+        flag.header.discontinuity = true;
+        let units = feed(
+            PidKind::Pes,
+            [flag, pkt(0x100, 0, true, &[1]), pkt(0x100, 1, true, &[2])],
+        );
+        assert!(units[0].discontinuity);
+    }
+
+    #[test]
+    fn whole_sections_close_at_once_and_tails_finish_the_previous_one() {
+        // A section completing in a single packet closes on its own.
+        let section = [0x00, 0x00, 0x80, 0x02, 0xAA, 0xBB];
+        assert_eq!(feed(PidKind::Table, [pkt(0, 0, true, &section)]).len(), 1);
+
+        // A 10-byte section split so that its last 3 bytes come before the
+        // pointer_field's target in the next unit-starting packet.
+        let mut first = vec![0x00, 0x02, 0x00, 0x0A];
+        first.extend([0xAB; 7]);
+        let mut second = vec![0x03, 0xAB, 0xAB, 0xAB];
+        second.extend([0x02, 0x00, 0x01, 0xCD]);
+        let units = feed(
+            PidKind::Sections,
+            [pkt(0x1F0, 0, true, &first), pkt(0x1F0, 1, true, &second)],
+        );
+        let first_unit = payloads(&units[0]);
+        assert_eq!(first_unit.len(), 1 + 13, "the tail joined its section");
+        assert_eq!(units.len(), 2, "the next section is whole too");
+    }
+
+    #[test]
+    fn private_sections_may_clear_the_syntax_bit() {
+        // SCTE-35's section_syntax_indicator is 0; the length still counts.
+        let mut first = vec![0x00, 0xFC, 0x30, 0x05];
+        first.extend([0x01; 2]);
+        let units = feed(
+            PidKind::Sections,
+            [
+                pkt(0x1F0, 0, true, &first),
+                pkt(0x1F0, 1, false, &[0x01; 3]),
+            ],
+        );
+        assert_eq!(units.len(), 1);
+        assert_eq!(payloads(&units[0]).len(), 1 + 8);
+        // The same bytes on a table PID end at the clear bit.
+        assert_eq!(feed(PidKind::Table, [pkt(0, 0, true, &first)]).len(), 1);
+    }
+
+    #[test]
+    fn units_past_their_limit_are_dropped() {
+        static CHUNK: [u8; 184] = [0; 184];
+        let mut accumulator = Accumulator::default();
+        let mut units = Vec::new();
+        let mut packet = pkt(0x100, 0, true, &[]);
+        packet.payload = Bytes::from_static(&CHUNK);
+        accumulator.add(packet.clone(), PidKind::Pes, &mut |u| units.push(u));
+        packet.header.payload_unit_start = false;
+        let mut added = 1;
+        while !accumulator.packets.is_empty() {
+            packet.header.continuity_counter =
+                (packet.header.continuity_counter + 1) & 0x0F;
+            accumulator.add(packet.clone(), PidKind::Pes, &mut |u| units.push(u));
+            added += 1;
+        }
         assert_eq!(
-            flushed.len(),
-            1,
-            "only the post-discontinuity packet survives"
+            added,
+            MAX_PES_BYTES / CHUNK.len() + 1,
+            "dropped once past the limit"
         );
+        assert!(units.is_empty());
     }
 
     #[test]
-    fn duplicate_filtered() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 3, true, &[0x01]), &pm);
-        assert!(
-            acc.add(pkt(0x100, 3, false, &[0x01]), &pm).is_none(),
-            "dupe dropped"
-        );
-        let flushed = acc.add(pkt(0x100, 4, true, &[0x02]), &pm).unwrap();
-        assert_eq!(flushed.len(), 1, "only the original, not the dupe");
-    }
-
-    #[test]
-    fn duplicate_then_in_sequence_packet() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 3, true, &[0x01]), &pm);
-        acc.add(pkt(0x100, 3, false, &[0x01]), &pm); // duplicate, dropped
-        acc.add(pkt(0x100, 4, false, &[0x02]), &pm); // in-order, appended
-        let flushed = acc.add(pkt(0x100, 5, true, &[0x03]), &pm).unwrap();
-        assert_eq!(flushed.len(), 2, "original + in-order continuation");
-    }
-
-    #[test]
-    fn tei_discards_buffer() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        let mut tei = pkt(0x100, 1, false, &[0x02]);
-        tei.header.transport_error = true;
-        acc.add(tei, &pm);
-        // Buffer cleared by TEI; later PUSI has nothing to flush.
-        assert!(acc.add(pkt(0x100, 2, true, &[0x03]), &pm).is_none());
-    }
-
-    #[test]
-    fn tei_discards_multi_packet_buffer() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        acc.add(pkt(0x100, 1, false, &[0x02]), &pm);
-        acc.add(pkt(0x100, 2, false, &[0x03]), &pm);
-        let mut tei = pkt(0x100, 3, false, &[0x04]);
-        tei.header.transport_error = true;
-        acc.add(tei, &pm);
-        assert!(acc.add(pkt(0x100, 4, true, &[0x05]), &pm).is_none());
-    }
-
-    #[test]
-    fn adaptation_only_skipped() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        let mut af_only = pkt(0x100, 0, false, &[]);
-        af_only.header.has_payload = false;
-        af_only.header.has_adaptation_field = true;
-        assert!(acc.add(af_only, &pm).is_none());
-    }
-
-    #[test]
-    fn cc_wraparound_preserved() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 15, true, &[0x01]), &pm);
-        acc.add(pkt(0x100, 0, false, &[0x02]), &pm); // 15 -> 0 is expected
-        let flushed = acc.add(pkt(0x100, 1, true, &[0x03]), &pm).unwrap();
-        assert_eq!(flushed.len(), 2);
-    }
-
-    #[test]
-    fn discontinuity_indicator_preserves_buffer() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        acc.add(pkt(0x100, 1, false, &[0x02]), &pm);
-        // CC 1 -> 9 but discontinuity indicator set: buffer preserved.
-        let mut disc = pkt(0x100, 9, false, &[0x03]);
-        disc.header.discontinuity = true;
-        acc.add(disc, &pm);
-        let flushed = acc.add(pkt(0x100, 10, true, &[0x04]), &pm).unwrap();
-        assert_eq!(flushed.len(), 3);
-    }
-
-    #[test]
-    fn discontinuity_indicator_with_cc_equal_prev_is_not_a_duplicate() {
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100);
-        acc.add(pkt(0x100, 3, true, &[0x01]), &pm);
-        let mut disc = pkt(0x100, 3, false, &[0x02]); // same CC, but DI set
-        disc.header.discontinuity = true;
-        acc.add(disc, &pm);
-        let flushed = acc.add(pkt(0x100, 4, true, &[0x03]), &pm).unwrap();
-        assert_eq!(flushed.len(), 2, "DI packet appended despite CC==prev");
-    }
-
-    #[test]
-    fn pool_dump_sorted_by_pid() {
-        let pm = empty_map();
-        let mut pool = PacketPool::default();
-        pool.add(pkt(0x200, 0, true, &[0x02]), &pm);
-        pool.add(pkt(0x100, 0, true, &[0x01]), &pm);
-        pool.add(pkt(0x000, 0, true, &[0x00]), &pm);
-        let groups = pool.dump();
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0][0].header.pid, 0x000);
-        assert_eq!(groups[1][0].header.pid, 0x100);
-        assert_eq!(groups[2][0].header.pid, 0x200);
-    }
-
-    fn psi_payload(section_len_byte: u8, present: usize) -> Vec<u8> {
-        // pointer_field=0, table_id=0x00, ssi=1 + section_length, then `present`
-        // section bytes.
-        let mut v = vec![0x00, 0x00, 0x80, section_len_byte];
-        v.extend(std::iter::repeat_n(0x01, present));
-        v
-    }
-
-    #[test]
-    fn psi_complete_single_section() {
-        let packets = [pkt(0, 0, true, &psi_payload(5, 5))];
-        assert!(is_psi_complete(&packets));
-    }
-
-    #[test]
-    fn psi_incomplete_section() {
-        let packets = [pkt(0, 0, true, &psi_payload(10, 3))];
-        assert!(!is_psi_complete(&packets));
-    }
-
-    #[test]
-    fn psi_complete_with_padding() {
-        let payload = vec![0x00, 0x00, 0x00, 0x02, 0x01, 0x02, 0xFF, 0xFF];
-        let packets = [pkt(0, 0, true, &payload)];
-        assert!(is_psi_complete(&packets));
-    }
-
-    #[test]
-    fn psi_complete_across_two_packets() {
-        let mut full = vec![0x00, 0x00, 0x80, 0x0A]; // section_length = 10
-        full.extend(std::iter::repeat_n(0xAB, 10));
-        let (first, second) = full.split_at(8);
-        let p1 = pkt(0, 0, true, first);
-        assert!(!is_psi_complete(std::slice::from_ref(&p1)));
-        let p2 = pkt(0, 1, false, second);
-        assert!(is_psi_complete(&[p1, p2]));
-    }
-
-    #[test]
-    fn psi_pointer_field_at_end_is_incomplete() {
-        let packets = [pkt(0, 0, true, &[0x00])];
-        assert!(!is_psi_complete(&packets));
-    }
-
-    #[test]
-    fn psi_completeness_only_for_psi_pids() {
-        // A complete-looking section on a non-PSI PID is never flushed by the
-        // completeness path (only PUSI flushes it).
-        let pm = empty_map();
-        let mut acc = PacketAccumulator::new(0x100); // not PID 0, not a PMT PID
-        let flushed = acc.add(pkt(0x100, 0, true, &psi_payload(5, 5)), &pm);
-        assert!(flushed.is_none());
-    }
-
-    #[test]
-    fn psi_completeness_flush_for_pmt_pid() {
-        // Once a PID is registered as a PMT PID, completeness flushes it.
-        let mut pm = empty_map();
-        pm.add_pmt_pid(0x100);
-        let mut acc = PacketAccumulator::new(0x100);
-        let flushed = acc.add(pkt(0x100, 0, true, &psi_payload(5, 5)), &pm);
-        assert_eq!(flushed.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn pusi_flush_suppresses_completeness_check_this_call() {
-        let pm = ProgramMap::default(); // PID 0 is PSI
-        let mut acc = PacketAccumulator::new(0);
-        // First complete section flushes via the completeness path.
-        let first = acc.add(pkt(0, 0, true, &psi_payload(5, 5)), &pm);
-        assert_eq!(first.unwrap().len(), 1);
-        // A second PUSI packet that is itself complete: buffer was empty, so
-        // PUSI doesn't flush; completeness flushes it.
-        let second = acc.add(pkt(0, 1, true, &psi_payload(5, 5)), &pm);
-        assert_eq!(second.unwrap().len(), 1);
+    fn programs_declare_their_section_pids_and_what_changed() {
+        use crate::psi::{ElementaryStream, Pmt, StreamType};
+        let pmt = |streams: &[(u8, u16)]| DemuxerData {
+            pid: 0x1000,
+            kind: DataKind::Pmt(Pmt {
+                program_number: 1,
+                pcr_pid: 0x100,
+                version: 0,
+                current_next_indicator: true,
+                program_info: Bytes::new(),
+                elementary_streams: streams
+                    .iter()
+                    .map(|&(stream_type, pid)| ElementaryStream {
+                        stream_type: StreamType::from(stream_type),
+                        pid,
+                        descriptors: Bytes::new(),
+                    })
+                    .collect(),
+            }),
+        };
+        let mut map = ProgramMap::default();
+        assert!(map.learn(&pmt(&[(0x1B, 0x100), (0x86, 0x1F0)])).is_empty());
+        assert_eq!(map.kind(0x1F0), PidKind::Sections);
+        assert_eq!(map.kind(0x100), PidKind::Pes);
+        assert_eq!(map.kind(PID_PAT), PidKind::Table);
+        // A repetition changes nothing.
+        assert!(map.learn(&pmt(&[(0x1B, 0x100), (0x86, 0x1F0)])).is_empty());
+        // A version that drops the cues and recodes the video makes the cue
+        // PID plain again, and names both for flushing.
+        assert_eq!(map.learn(&pmt(&[(0x24, 0x100)])), [0x100, 0x1F0]);
+        assert_eq!(map.kind(0x1F0), PidKind::Pes);
     }
 }

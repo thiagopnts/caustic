@@ -275,6 +275,7 @@ where
                 }
                 out.emit(TrackEvent::Removed(id));
             }
+            TrackEvent::Discontinuity => out.emit(TrackEvent::Discontinuity),
         }
     }
 
@@ -423,6 +424,7 @@ where
                 }
                 out.emit(TrackEvent::Removed(id));
             }
+            TrackEvent::Discontinuity => out.emit(TrackEvent::Discontinuity),
         }
     }
 

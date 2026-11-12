@@ -39,6 +39,9 @@ fn frames(pes_payloads: Vec<Bytes>) {
   become frame metadata on request. The bitstream keeps them.
 - Payloads are zero-copy slices of the input. Only a unit that spans chunks
   is copied, once.
+- `av1::from_start_codes` and `av1::to_start_codes` convert between the
+  low-overhead format and the start code format of AV1's MPEG-2 TS
+  carriage.
 
 ## Features
 

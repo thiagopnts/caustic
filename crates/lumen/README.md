@@ -38,8 +38,10 @@ fn rebase(config: AacConfig) -> Vec<TrackEvent> {
   `isolate` moves heavy work to its own thread, and `drive` accepts only
   `Inline` chains.
 - `timeline`: `Rebase` gives every track of a broadcast one continuous
-  timeline across discontinuities and reconnects. `Rebase::retime` moves
-  times that payloads carry with their frames, such as SCTE-35 splice times.
+  timeline across discontinuities and reconnects; a source that reconnects
+  emits `TrackEvent::Discontinuity`, and the timeline splices at the next
+  frame of any track. `Rebase::retime` moves times that payloads carry with
+  their frames, such as SCTE-35 splice times.
 
 ## Features
 

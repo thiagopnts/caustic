@@ -286,4 +286,31 @@ mod tests {
         let payloads: Vec<u8> = frames.iter().map(|frame| frame.payload[0]).collect();
         assert_eq!(payloads, [0, 2, 3, 4], "the frame cut at 15 is gone");
     }
+
+    #[test]
+    fn every_frame_of_a_damaged_chunk_is_flagged() {
+        let stream = stream();
+        let (first, second) = stream.split_at(10 + 11); // two whole frames
+        let mut parser = AdtsParser::new();
+        let mut frames = Vec::new();
+        let flags = FrameFlags::CORRUPT | FrameFlags::DISCONTINUITY;
+        parser.push(
+            Chunk::new(Bytes::copy_from_slice(first)).with_flags(flags),
+            &mut frames,
+        );
+        parser.push(Chunk::new(Bytes::copy_from_slice(second)), &mut frames);
+        let flags: Vec<FrameFlags> = frames.iter().map(|frame| frame.flags).collect();
+        let key = FrameFlags::KEY;
+        assert_eq!(
+            flags,
+            [
+                key | FrameFlags::CORRUPT | FrameFlags::DISCONTINUITY,
+                key | FrameFlags::CORRUPT,
+                key,
+                key,
+                key,
+            ],
+            "the discontinuity marks the first frame, the damage both"
+        );
+    }
 }

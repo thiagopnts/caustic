@@ -1,16 +1,18 @@
-//! The streaming demuxer: an [`Iterator`] over the parsed units of a transport
-//! stream read from any [`Read`] source.
+//! The demuxer's units, and [`Demuxer`]: an [`Iterator`] over the parsed
+//! units of a transport stream read from any [`Read`] source.
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
-use crate::accumulator::{PacketPool, ProgramMap, concat_payloads};
-use crate::packet::{Packet, SYNC_BYTE, TS_PACKET_SIZE, parse_packet};
-use crate::pes::{Pes, is_pes_payload, parse_pes};
-use crate::psi::{
-    Pat, Pmt, TABLE_ID_PAT, TABLE_ID_PMT, parse_pat_section, parse_pmt_section,
-};
+use crate::packet::{Packet, SYNC_BYTE};
+use crate::pes::Pes;
+use crate::psi::{Pat, Pmt};
+use crate::push::PushDemuxer;
+
+/// Packets read per [`Read::read`] call.
+const READ_PACKETS: usize = 64;
 
 /// The on-wire size of each transport-stream packet.
 ///
@@ -43,7 +45,7 @@ impl PacketSize {
     }
 
     /// Offset of the 188-byte TS packet (the `0x47` sync byte) within a stride.
-    const fn sync_offset(self) -> usize {
+    pub(crate) const fn sync_offset(self) -> usize {
         match self {
             Self::M2ts => 4,
             Self::Ts | Self::Dvb => 0,
@@ -136,6 +138,10 @@ pub enum DataKind {
     Pmt(Pmt),
     /// A reassembled PES packet.
     Pes(Pes),
+    /// A private section, from `table_id` through its last byte, on a PID
+    /// whose PMT entry carries sections, such as an SCTE-35 cue. Its CRC is
+    /// not checked here.
+    Section(Bytes),
 }
 
 impl DemuxerData {
@@ -162,6 +168,14 @@ impl DemuxerData {
             _ => None,
         }
     }
+
+    /// Borrows the private section, if this unit is one.
+    pub fn section(&self) -> Option<&Bytes> {
+        match &self.kind {
+            DataKind::Section(section) => Some(section),
+            _ => None,
+        }
+    }
 }
 
 /// An MPEG-TS demuxer that reads packets from a [`Read`] source and yields
@@ -169,8 +183,9 @@ impl DemuxerData {
 ///
 /// The demuxer is an [`Iterator`]: each [`next`](Iterator::next) returns
 /// `Some(Ok(unit))`, `Some(Err(io_error))` if the underlying reader fails, or
-/// `None` at end of stream. Malformed packets and sections are silently
-/// skipped, mirroring how a real receiver tolerates corruption.
+/// `None` at end of stream. It reads into [`Bytes`] chunks and feeds a
+/// [`PushDemuxer`], so it parses exactly what that does: malformed packets and
+/// sections are skipped, mirroring how a real receiver tolerates corruption.
 ///
 /// ```no_run
 /// use bdtss::{Demuxer, DataKind};
@@ -201,13 +216,9 @@ impl DemuxerData {
 /// a read timeout.
 pub struct Demuxer<R> {
     reader: R,
-    packet_size: PacketSize,
-    read_buf: Vec<u8>,
-    pool: PacketPool,
-    program_map: ProgramMap,
-    parser: Option<PacketsParser>,
-    pending: std::collections::VecDeque<DemuxerData>,
-    drained: bool,
+    demuxer: PushDemuxer,
+    pending: VecDeque<DemuxerData>,
+    done: bool,
 }
 
 impl<R: Read> Demuxer<R> {
@@ -220,188 +231,22 @@ impl<R: Read> Demuxer<R> {
     pub fn with_packet_size(reader: R, packet_size: PacketSize) -> Self {
         Self {
             reader,
-            packet_size,
-            read_buf: vec![0u8; packet_size.stride()],
-            pool: PacketPool::default(),
-            program_map: ProgramMap::default(),
-            parser: None,
-            pending: std::collections::VecDeque::new(),
-            drained: false,
+            demuxer: PushDemuxer::with_packet_size(packet_size),
+            pending: VecDeque::new(),
+            done: false,
         }
     }
 
     /// Installs a callback invoked with each completed packet group before the
-    /// demuxer's own parsing, letting you intercept PIDs it doesn't handle
-    /// (e.g. SCTE-35). Builder-style; returns `self`.
+    /// demuxer's own parsing, letting you intercept PIDs it doesn't handle.
+    /// Builder-style; returns `self`.
     pub fn with_parser<F>(mut self, parser: F) -> Self
     where
         F: FnMut(&[Packet]) -> ParseOutcome + Send + 'static,
     {
-        self.parser = Some(Box::new(parser));
+        self.demuxer = self.demuxer.with_parser(parser);
         self
     }
-
-    /// Reads one packet's worth of bytes into `read_buf`.
-    fn read_stride(&mut self) -> Result<ReadStep, io::Error> {
-        match self.reader.read_exact(&mut self.read_buf) {
-            Ok(()) => Ok(ReadStep::Packet),
-            // A clean EOF, or a truncated trailing packet, ends the stream.
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(ReadStep::Eof),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Runs the parser callback then the standard PSI/PES parsing for one group.
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(
-            level = "trace",
-            skip_all,
-            fields(packets = packets.len(), pid = ?packets.first().map(|p| p.header.pid))
-        )
-    )]
-    fn process_packets(&mut self, packets: Vec<Packet>) -> Vec<DemuxerData> {
-        let Some(first) = packets.first() else {
-            return Vec::new();
-        };
-        let pid = first.header.pid;
-
-        if let Some(parser) = self.parser.as_mut() {
-            match parser(&packets) {
-                ParseOutcome::Skip(results) => return results,
-                ParseOutcome::Continue => {}
-            }
-        }
-
-        let payload = concat_payloads(&packets);
-        if payload.is_empty() {
-            return Vec::new();
-        }
-
-        if self.program_map.is_psi_pid(pid) {
-            return parse_psi_sections(payload, pid);
-        }
-        if is_pes_payload(&payload)
-            && let Ok(pes) = parse_pes(payload)
-        {
-            return vec![DemuxerData {
-                pid,
-                kind: DataKind::Pes(pes),
-            }];
-        }
-        Vec::new()
-    }
-
-    /// Flushes every buffered PID at end of stream, in ascending PID order so
-    /// the PAT registers PMT PIDs before those PMT groups are processed.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
-    fn drain(&mut self) {
-        for group in self.pool.dump() {
-            let results = self.process_packets(group);
-            register_pmt_pids(&mut self.program_map, &results);
-            self.pending.extend(results);
-        }
-    }
-}
-
-#[non_exhaustive]
-enum ReadStep {
-    Packet,
-    Eof,
-}
-
-/// Registers the PMT PIDs announced by any PAT in `results`, so subsequent
-/// packets on those PIDs are parsed as PSI.
-fn register_pmt_pids(program_map: &mut ProgramMap, results: &[DemuxerData]) {
-    for data in results {
-        if let DataKind::Pat(pat) = &data.kind {
-            for program in &pat.programs {
-                program_map.add_pmt_pid(program.pmt_pid);
-            }
-        }
-    }
-}
-
-/// Walks the PSI sections in one reassembled payload, emitting a [`DemuxerData`]
-/// per PAT/PMT section. A section that fails to parse (bad CRC, too short)
-/// discards the whole payload.
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(level = "trace", skip_all, fields(pid, bytes = payload.len()))
-)]
-fn parse_psi_sections(payload: Bytes, pid: u16) -> Vec<DemuxerData> {
-    let mut results = Vec::new();
-    if payload.is_empty() {
-        return results;
-    }
-    let pointer_field = payload[0] as usize;
-    let mut offset = 1 + pointer_field;
-    if offset >= payload.len() {
-        return results;
-    }
-
-    while offset < payload.len() {
-        let table_id = payload[offset];
-        if table_id == 0xFF {
-            break; // stuffing
-        }
-        if offset + 3 > payload.len() {
-            break;
-        }
-        // section_syntax_indicator must be set; a clear bit marks padding.
-        if payload[offset + 1] & 0x80 == 0 {
-            break;
-        }
-        let section_length = (usize::from(payload[offset + 1] & 0x0F) << 8)
-            | usize::from(payload[offset + 2]);
-        let section_end = offset + 3 + section_length;
-        if section_end > payload.len() {
-            break;
-        }
-        let section = payload.slice(offset..section_end);
-
-        match table_id {
-            TABLE_ID_PAT => match parse_pat_section(section) {
-                Ok(pat) => {
-                    log::debug!("PAT on pid {pid}: {} programs", pat.programs.len());
-                    results.push(DemuxerData {
-                        pid,
-                        kind: DataKind::Pat(pat),
-                    });
-                }
-                Err(e) => {
-                    if let crate::ParseError::CrcMismatch { .. } = e {
-                        log::warn!("discarding PSI on pid {pid}: {e}");
-                    }
-                    return Vec::new();
-                }
-            },
-            TABLE_ID_PMT => match parse_pmt_section(section) {
-                Ok(pmt) => {
-                    log::debug!(
-                        "PMT on pid {pid}: program {}, {} streams",
-                        pmt.program_number,
-                        pmt.elementary_streams.len()
-                    );
-                    results.push(DemuxerData {
-                        pid,
-                        kind: DataKind::Pmt(pmt),
-                    });
-                }
-                Err(e) => {
-                    if let crate::ParseError::CrcMismatch { .. } = e {
-                        log::warn!("discarding PSI on pid {pid}: {e}");
-                    }
-                    return Vec::new();
-                }
-            },
-            _ => {} // unknown table: skip this section
-        }
-
-        offset = section_end;
-    }
-
-    results
 }
 
 impl<R: Read> Iterator for Demuxer<R> {
@@ -409,37 +254,37 @@ impl<R: Read> Iterator for Demuxer<R> {
 
     #[cfg_attr(
         feature = "tracing",
-        tracing::instrument(name = "demux_next", level = "trace", skip_all, fields(stride = self.packet_size.stride()))
+        tracing::instrument(
+            name = "demux_next",
+            level = "trace",
+            skip_all,
+            fields(stride = self.demuxer.packet_size().stride())
+        )
     )]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(data) = self.pending.pop_front() {
                 return Some(Ok(data));
             }
-            if self.drained {
+            if self.done {
                 return None;
             }
-
-            match self.read_stride() {
-                Err(e) => return Some(Err(e)),
-                Ok(ReadStep::Eof) => {
-                    self.drained = true;
-                    self.drain();
-                    continue;
+            let mut buf =
+                BytesMut::zeroed(self.demuxer.packet_size().stride() * READ_PACKETS);
+            let pending = &mut self.pending;
+            match self.reader.read(&mut buf) {
+                // A clean end, or a truncated trailing packet, ends the stream.
+                Ok(0) => {
+                    self.done = true;
+                    self.demuxer.flush(|data| pending.push_back(data));
                 }
-                Ok(ReadStep::Packet) => {
-                    let off = self.packet_size.sync_offset();
-                    let window = &self.read_buf[off..off + TS_PACKET_SIZE];
-                    let Ok(packet) = parse_packet(window) else {
-                        continue; // skip corrupt packet
-                    };
-                    if let Some(group) = self.pool.add(packet, &self.program_map) {
-                        let results = self.process_packets(group);
-                        register_pmt_pids(&mut self.program_map, &results);
-                        self.pending.extend(results);
-                    }
-                    continue;
+                Ok(read) => {
+                    buf.truncate(read);
+                    self.demuxer
+                        .push(buf.freeze(), |data| pending.push_back(data));
                 }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Some(Err(error)),
             }
         }
     }

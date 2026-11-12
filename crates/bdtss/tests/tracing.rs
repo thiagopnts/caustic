@@ -69,6 +69,7 @@ fn hot_path_spans_record_metadata_without_payloads() {
     for name in [
         "detect_packet_size",
         "demux_next",
+        "demux_push",
         "parse_packet",
         "accumulate_packet",
         "process_packets",

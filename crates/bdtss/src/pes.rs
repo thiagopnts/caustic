@@ -69,6 +69,12 @@ pub struct Pes {
     pub dts: Option<Timestamp>,
     /// The elementary-stream data (a zero-copy slice of the reassembled payload).
     pub data: Bytes,
+    /// Packets of this PES were lost: their continuity counters skip, so
+    /// `data` is what arrived around the gap.
+    pub corrupt: bool,
+    /// A packet of this PES set the `discontinuity_indicator`: its
+    /// timestamps may jump from the previous PES's.
+    pub discontinuity: bool,
 }
 
 /// Returns `true` if `data` starts with the PES start-code prefix `00 00 01`.
@@ -97,7 +103,8 @@ fn has_optional_header(stream_id: u8) -> bool {
 /// Parses a reassembled PES packet payload.
 ///
 /// `payload` is the concatenation of one PES unit's TS-packet payloads. The
-/// returned [`Pes::data`] is a zero-copy slice of it. Never panics.
+/// returned [`Pes::data`] is a zero-copy slice of it, and the packet-level
+/// flags are clear. Never panics.
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(level = "trace", skip_all, fields(bytes = payload.len()))
@@ -127,6 +134,8 @@ pub fn parse_pes(payload: Bytes) -> Result<Pes, ParseError> {
             pts: None,
             dts: None,
             data: payload.slice(6..end),
+            corrupt: false,
+            discontinuity: false,
         });
     }
 
@@ -170,6 +179,8 @@ pub fn parse_pes(payload: Bytes) -> Result<Pes, ParseError> {
         pts,
         dts,
         data: payload.slice(start..end),
+        corrupt: false,
+        discontinuity: false,
     })
 }
 

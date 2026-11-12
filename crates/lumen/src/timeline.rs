@@ -15,6 +15,13 @@
 //! 90 kHz. Keep one rebaser for the life of a broadcast, not a connection, so
 //! a reconnect continues the timeline instead of restarting it.
 //!
+//! A source that breaks off and resumes, as on a reconnect, says so with
+//! [`TrackEvent::Discontinuity`]. The first frame after it opens an epoch,
+//! whichever its track, spliced after the latest frame of the timeline, and
+//! every other track joins that epoch with its next frame. So the timeline
+//! continues even when the new session's first frame belongs to a track the
+//! old one did not have.
+//!
 //! Some payloads carry times of their own on the source clock, such as the
 //! splice times of SCTE-35 cues. [`Rebase::retime`] registers a hook that
 //! moves them with their frame.
@@ -56,6 +63,11 @@ pub struct Rebase {
     epochs: Vec<Timestamp>,
     lanes: Vec<Lane>,
     retimers: Vec<Retimer>,
+    /// A [`TrackEvent::Discontinuity`] came: the next frame opens an epoch.
+    broken: bool,
+    /// The latest rebased decode time of a media track, where a break
+    /// splices the timeline.
+    latest: Option<Timestamp>,
 }
 
 /// A payload hook registered through [`Rebase::retime`], erased over its
@@ -85,6 +97,9 @@ struct Lane {
     /// frame this track is spliced when it opens an epoch. The shortest, so
     /// a gap from lost frames does not stretch the splice.
     step: i64,
+    /// A break opened an epoch since this track's last frame: its next
+    /// frame joins it.
+    rejoin: bool,
 }
 
 impl Rebase {
@@ -95,6 +110,8 @@ impl Rebase {
             epochs: Vec::new(),
             lanes: Vec::new(),
             retimers: Vec::new(),
+            broken: false,
+            latest: None,
         }
     }
 
@@ -134,6 +151,7 @@ impl Rebase {
             epoch: 0,
             last: None,
             step: 0,
+            rejoin: false,
         });
         self.lanes.len() - 1
     }
@@ -151,47 +169,90 @@ impl Rebase {
             self.epochs
                 .push(Timestamp::new(start.ticks() - source.ticks(), scale));
         }
+        let index = self.lane(id);
+        if std::mem::take(&mut self.broken) {
+            // One frame after the latest, or one tick for a sparse track,
+            // whose long steps say nothing about a frame's length.
+            let lane = &self.lanes[index];
+            let step = if lane.sparse { 1 } else { lane.step.max(1) };
+            let splice = match self.latest {
+                Some(latest) => latest.rescale(scale).add_ticks(step),
+                None => Timestamp::from_duration(self.config.start, scale),
+            };
+            self.epochs
+                .push(Timestamp::new(splice.ticks() - source.ticks(), scale));
+            for lane in &mut self.lanes {
+                lane.rejoin = true;
+            }
+            log::info!(
+                "timeline break: track {id} opened epoch {}",
+                self.epochs.len() - 1
+            );
+        }
         let latest = self.epochs.len() - 1;
         let max_step = Timestamp::from_duration(self.config.max_step, scale).ticks();
-        let index = self.lane(id);
         let lane = &mut self.lanes[index];
-        match lane.last {
+        if std::mem::take(&mut lane.rejoin) {
+            lane.epoch = latest;
+        } else {
+            lane.place(&mut self.epochs, source, flags, max_step);
+        }
+        let offset = self.epochs[lane.epoch].rescale(scale).ticks();
+        let out = source.add_ticks(offset);
+        lane.last = Some((source, out));
+        if !lane.sparse {
+            self.latest = Some(self.latest.map_or(out, |latest| latest.max(out)));
+        }
+        offset
+    }
+}
+
+impl Lane {
+    /// Places this track's frame decoded at `source` in an epoch: the
+    /// current one, the latest when it crosses a discontinuity another track
+    /// crossed first, or a new one it opens.
+    fn place(
+        &mut self,
+        epochs: &mut Vec<Timestamp>,
+        source: Timestamp,
+        flags: FrameFlags,
+        max_step: i64,
+    ) {
+        let (id, scale, latest) = (self.id, source.scale(), epochs.len() - 1);
+        match self.last {
             // A new track, or a sparse one, rides the current epoch.
-            None => lane.epoch = latest,
-            Some(_) if lane.sparse => lane.epoch = latest,
+            None => self.epoch = latest,
+            Some(_) if self.sparse => self.epoch = latest,
             Some((last_source, last_out)) => {
                 let step = source.since(last_source);
                 if flags.contains(FrameFlags::DISCONTINUITY)
                     || step < 0
                     || step > max_step
                 {
-                    if lane.epoch < latest {
+                    if self.epoch < latest {
                         log::debug!(
                             "track {id} followed the timeline into epoch {latest}"
                         );
-                        lane.epoch = latest;
+                        self.epoch = latest;
                     } else {
-                        let splice = last_out.rescale(scale).add_ticks(lane.step.max(1));
-                        self.epochs
+                        let splice = last_out.rescale(scale).add_ticks(self.step.max(1));
+                        epochs
                             .push(Timestamp::new(splice.ticks() - source.ticks(), scale));
-                        lane.epoch = latest + 1;
+                        self.epoch = latest + 1;
                         log::info!(
                             "track {id}: timeline discontinuity of {step} ticks, spliced into epoch {}",
-                            lane.epoch
+                            self.epoch
                         );
                     }
                 } else if step > 0 {
-                    lane.step = if lane.step == 0 {
+                    self.step = if self.step == 0 {
                         step
                     } else {
-                        lane.step.min(step)
+                        self.step.min(step)
                     };
                 }
             }
         }
-        let offset = self.epochs[lane.epoch].rescale(scale).ticks();
-        lane.last = Some((source, source.add_ticks(offset)));
-        offset
     }
 }
 
@@ -226,6 +287,11 @@ impl Stage for Rebase {
             TrackEvent::Removed(id) => {
                 self.lanes.retain(|lane| lane.id != id);
                 out.emit(TrackEvent::Removed(id));
+            }
+            TrackEvent::Discontinuity => {
+                // Before the first frame, there is nothing to splice.
+                self.broken = !self.epochs.is_empty();
+                out.emit(TrackEvent::Discontinuity);
             }
         }
     }

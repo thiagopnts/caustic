@@ -84,6 +84,13 @@ fn data_types_round_trip() {
             pts: Some(Timestamp(90_000)),
             dts: None,
             data: Bytes::from_static(&[0xDE, 0xAD]),
+            corrupt: true,
+            discontinuity: false,
         }),
+    });
+
+    roundtrip(&DemuxerData {
+        pid: 0x1F0,
+        kind: DataKind::Section(Bytes::from_static(&[0xFC, 0x30, 0x00])),
     });
 }
