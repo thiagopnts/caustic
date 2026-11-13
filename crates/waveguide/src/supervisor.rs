@@ -9,7 +9,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lumen::stage::Inline;
+use lumen::frame::FrameFlags;
+use lumen::stage::{Emit, Inline, Stage};
 use lumen::track::TrackEvent;
 use radiant::{Hub, HubEvent, Interleave, Lag, Publisher};
 use tokio::sync::oneshot;
@@ -296,6 +297,75 @@ impl Supervisor {
         ));
     }
 
+    /// Runs a stage over the broadcast `from` names in its hub, and
+    /// publishes what the stage emits as the broadcast `to` names in its
+    /// own: a transcode, a filter, any processing between hubs. To the
+    /// runtime it is an input of `to`'s hub.
+    ///
+    /// `build` makes the stage on a thread of its own, once, so the stage
+    /// need not be `Send`. GPU stages, whose devices are bound to the thread
+    /// that opens them, run there as on a device worker, and the models they
+    /// load are loaded once. The source broadcast is held from now, as
+    /// [`write`](Self::write) holds its own, so a source that starts while
+    /// the stage is built loses nothing. It is read in decode order with
+    /// `lag`:
+    ///
+    /// - [`Lag::Lossless`] processes every frame, holding the source back
+    ///   until the stage takes it, and ends with the source broadcast, as a
+    ///   job over a file does.
+    /// - Any other lag is live. A stage that falls behind skips ahead, a
+    ///   group at a time, and the process follows `from` from one broadcast
+    ///   to the next until shutdown, publishing `to` for each, from its
+    ///   source's first event.
+    ///
+    /// At the end of each source broadcast, and on shutdown, the stage is
+    /// flushed into `to`; it then takes the next broadcast's events.
+    ///
+    /// The source's timeline is continuous already, so what the stage emits
+    /// loses its discontinuities on the way out, after the stage has seen
+    /// them, and `to` takes its hub's timeline with a shift. That hub's
+    /// rebase should allow steps longer than any a live stage skips, so it
+    /// never splices. Separate hubs also keep the source from outputs that
+    /// serve every broadcast of theirs, as MoQ servers do.
+    pub fn process<F, S, E>(
+        &mut self,
+        from: (&Hub, &str),
+        to: (&Hub, &str),
+        lag: Lag,
+        build: F,
+    ) where
+        F: FnOnce() -> Result<S, E> + Send + 'static,
+        S: Stage<In = TrackEvent, Out = TrackEvent> + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (source, name) = (self.adopt(from.0), from.1.to_string());
+        let (target, output) = (self.adopt(to.0), to.1.to_string());
+        let first = source.subscribe(&name).map(|reader| reader.interleave(lag));
+        let label = format!("process {name}");
+        let thread = label.clone();
+        self.inputs.push((
+            label,
+            Box::new(move |shutdown| {
+                reactor(&thread, move || async move {
+                    let mut stage =
+                        build().map_err(|error| Failure::Io(io::Error::other(error)))?;
+                    let mut events = first;
+                    while let Some(interleave) = events.take() {
+                        let ended =
+                            relay(interleave, &mut stage, &target, &output, &shutdown)
+                                .await?;
+                        if !ended || lag == Lag::Lossless {
+                            break;
+                        }
+                        events =
+                            source.subscribe(&name).map(|reader| reader.interleave(lag));
+                    }
+                    Ok(())
+                })
+            }),
+        ));
+    }
+
     fn adopt(&mut self, hub: &Hub) -> Hub {
         self.hubs.push(hub.clone());
         hub.clone()
@@ -362,6 +432,61 @@ impl Supervisor {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// Feeds a source broadcast's events through `stage` into the broadcast `to`
+/// of `target`, published from the source's first event, until the source
+/// ends or the runtime shuts down; then flushes the stage. Returns whether
+/// the source ended.
+async fn relay<S>(
+    mut events: Interleave,
+    stage: &mut S,
+    target: &Hub,
+    to: &str,
+    shutdown: &Shutdown,
+) -> Result<bool, Failure>
+where
+    S: Stage<In = TrackEvent, Out = TrackEvent>,
+{
+    let first = tokio::select! {
+        event = events.next() => event,
+        () = shutdown.triggered() => return Ok(false),
+    };
+    let Some(first) = first else {
+        return Ok(true);
+    };
+    let mut publisher = target.publish(to)?;
+    let mut sink = |event: TrackEvent| {
+        if let Some(event) = continuous(event) {
+            publisher.emit(event);
+        }
+    };
+    stage.push(first, &mut sink);
+    let ended = loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(event) => stage.push(event, &mut sink),
+                None => break true,
+            },
+            () = shutdown.triggered() => break false,
+        }
+    };
+    stage.flush(&mut sink);
+    Ok(ended)
+}
+
+/// `event` without its discontinuity: a processed broadcast's timeline
+/// continues across the ones its source spliced already.
+fn continuous(mut event: TrackEvent) -> Option<TrackEvent> {
+    match &mut event {
+        TrackEvent::Discontinuity => return None,
+        TrackEvent::Frame(_, frame) => {
+            let flags = frame.flags_mut();
+            *flags = flags.without(FrameFlags::DISCONTINUITY);
+        }
+        _ => {}
+    }
+    Some(event)
 }
 
 /// The error an input's end amounts to, if any.

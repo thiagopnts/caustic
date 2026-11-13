@@ -10,13 +10,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::*;
-use lumen::codec::{Aac, Codec, H264, Kind, Opaque, OpaqueConfig, OpaqueFormat};
-use lumen::frame::Frame;
+use lumen::codec::{
+    Aac, AnyFrame, Codec, H264, H265, Kind, Opaque, OpaqueConfig, OpaqueFormat,
+};
+use lumen::frame::{Frame, FrameFlags};
 use lumen::stage::{
-    Emit, Inline, Source, Split, Stage, derive, drive, isolate, isolate_with, map_codec,
+    Emit, Inline, Source, Split, Stage, derive, drive, drop_late_with, isolate,
+    isolate_with, map_codec, retain, transcode,
 };
 use lumen::time::{Timescale, Timestamp};
 use lumen::track::{TrackEvent, TrackId, TrackInfo};
@@ -108,6 +112,216 @@ fn per_codec_stages_retire_when_their_track_changes_codec() {
     assert!(matches!(out.last(), Some(TrackEvent::Frame(VIDEO, _))));
     chain.flush(&mut out);
     assert_eq!(flushed.load(Ordering::SeqCst), 1, "not flushed again");
+}
+
+/// Re-codes H.264 access units as H.265 ones with the same units, holding
+/// each back until the next, as a decoder and encoder would; it counts its
+/// flushes.
+struct Recode {
+    held: Option<Frame<H265>>,
+    flushed: Rc<Cell<usize>>,
+}
+
+impl Recode {
+    fn new(flushed: &Rc<Cell<usize>>) -> Self {
+        Self {
+            held: None,
+            flushed: flushed.clone(),
+        }
+    }
+}
+
+impl Stage for Recode {
+    type In = AnyFrame;
+    type Out = Frame<H265>;
+
+    fn push(&mut self, frame: AnyFrame, out: &mut impl Emit<Frame<H265>>) {
+        let Ok(frame) = H264::try_from_any(frame) else {
+            return;
+        };
+        let recoded =
+            Frame::<H265>::new(frame.pts, frame.payload).with_flags(frame.flags);
+        if let Some(previous) = self.held.replace(recoded) {
+            out.emit(previous);
+        }
+    }
+
+    fn flush(&mut self, out: &mut impl Emit<Frame<H265>>) {
+        self.flushed.set(self.flushed.get() + 1);
+        if let Some(held) = self.held.take() {
+            out.emit(held);
+        }
+    }
+}
+
+#[test]
+fn transcoded_tracks_are_announced_again_in_their_new_codec() {
+    let flushed = Rc::new(Cell::new(0));
+    let factory = {
+        let flushed = flushed.clone();
+        move |info: &TrackInfo| {
+            (info.kind() == Kind::Video).then(|| Recode::new(&flushed))
+        }
+    };
+    let mut chain = transcode::<H265, _, _>(factory);
+    let mut out = Vec::new();
+    chain.push(
+        TrackEvent::Added(h264_track(VIDEO).with_language("eng")),
+        &mut out,
+    );
+    chain.push(TrackEvent::Added(aac_track(AUDIO_1)), &mut out);
+    chain.push(TrackEvent::frame(VIDEO, picture(1_000, &[IDR])), &mut out);
+    chain.push(TrackEvent::frame(AUDIO_1, audio(1_000)), &mut out);
+    chain.push(TrackEvent::frame(VIDEO, picture(1_040, &[SLICE])), &mut out);
+
+    let tracks = announced(&out);
+    assert_eq!(
+        tracks[0],
+        TrackInfo::declared::<H265>(VIDEO, Timescale::MPEG).with_language("eng"),
+        "the same track, as H.265 not yet configured"
+    );
+    assert_eq!(tracks[1], aac_track(AUDIO_1), "audio as it was");
+    let video: Vec<_> = frames::<H265>(&out, VIDEO).iter().map(|f| f.pts).collect();
+    assert_eq!(video, [at(1_000)], "the second picture is still held");
+    assert!(frames::<H265>(&out, VIDEO)[0].is_key());
+    assert!(frames::<H264>(&out, VIDEO).is_empty(), "no H.264 left");
+    assert_eq!(frames::<Aac>(&out, AUDIO_1).len(), 1);
+
+    chain.push(TrackEvent::Removed(VIDEO), &mut out);
+    let tail: Vec<_> = out.iter().rev().take(2).collect();
+    assert!(
+        matches!(tail[0], TrackEvent::Removed(VIDEO))
+            && matches!(tail[1], TrackEvent::Frame(VIDEO, frame) if frame.pts() == at(1_040)),
+        "the held picture comes out before the track leaves: {tail:?}"
+    );
+    assert_eq!(flushed.get(), 1);
+}
+
+#[test]
+fn a_transcoded_track_keeps_its_stage_until_its_codec_changes() {
+    let flushed = Rc::new(Cell::new(0));
+    let built = Rc::new(Cell::new(0));
+    let factory = {
+        let (flushed, built) = (flushed.clone(), built.clone());
+        move |info: &TrackInfo| {
+            info.is::<H264>().then(|| {
+                built.set(built.get() + 1);
+                Recode::new(&flushed)
+            })
+        }
+    };
+    let mut chain = transcode::<H265, _, _>(factory);
+    let mut out = Vec::new();
+    chain.push(TrackEvent::Added(h264_track(VIDEO)), &mut out);
+    chain.push(TrackEvent::frame(VIDEO, picture(1_000, &[IDR])), &mut out);
+
+    // A configuration change announces the track again, in the same codec.
+    let resized = TrackInfo::new::<H264>(VIDEO, avc(720), Timescale::MPEG);
+    chain.push(TrackEvent::Added(resized), &mut out);
+    assert_eq!((built.get(), flushed.get()), (1, 0), "the same stage");
+    assert_eq!(
+        announced(&out).last(),
+        Some(&TrackInfo::declared::<H265>(VIDEO, Timescale::MPEG))
+    );
+
+    // MPEG-2 video now, which the factory leaves alone.
+    let mpeg2 = OpaqueConfig {
+        kind: Kind::Video,
+        format: OpaqueFormat::Ts {
+            stream_type: 0x02,
+            descriptors: Bytes::new(),
+        },
+    };
+    let info = TrackInfo::new::<Opaque>(VIDEO, mpeg2, Timescale::MPEG);
+    chain.push(TrackEvent::Added(info.clone()), &mut out);
+    assert_eq!((built.get(), flushed.get()), (1, 1), "flushed and retired");
+    assert_eq!(
+        announced(&out).last(),
+        Some(&info),
+        "passed through as it is"
+    );
+    assert_eq!(
+        frames::<H265>(&out, VIDEO).len(),
+        1,
+        "the held picture first"
+    );
+    let frame = Frame::<Opaque>::new(at(2_000), Bytes::from_static(&[0, 0, 1, 0xb3]));
+    chain.push(TrackEvent::frame(VIDEO, frame), &mut out);
+    assert_eq!(frames::<Opaque>(&out, VIDEO).len(), 1);
+    chain.flush(&mut out);
+    assert_eq!(flushed.get(), 1, "nothing left to flush");
+}
+
+#[test]
+fn retained_tracks_are_the_only_ones_left() {
+    let mut chain = retain(|info: &TrackInfo| info.is::<H264>());
+    let mut out = Vec::new();
+    chain.push(TrackEvent::Added(h264_track(VIDEO)), &mut out);
+    chain.push(TrackEvent::Added(aac_track(AUDIO_1)), &mut out);
+    chain.push(TrackEvent::frame(VIDEO, picture(1_000, &[IDR])), &mut out);
+    chain.push(TrackEvent::frame(AUDIO_1, audio(1_000)), &mut out);
+    chain.push(TrackEvent::Removed(AUDIO_1), &mut out);
+    assert_eq!(announced(&out), [h264_track(VIDEO)]);
+    assert_eq!(frames::<H264>(&out, VIDEO).len(), 1);
+    assert_eq!(out.len(), 2, "nothing of the audio: {out:?}");
+
+    // The track turns into something the predicate declines: it leaves.
+    let mpeg2 = OpaqueConfig {
+        kind: Kind::Video,
+        format: OpaqueFormat::Ts {
+            stream_type: 0x02,
+            descriptors: Bytes::new(),
+        },
+    };
+    let info = TrackInfo::new::<Opaque>(VIDEO, mpeg2, Timescale::MPEG);
+    chain.push(TrackEvent::Added(info), &mut out);
+    assert!(matches!(out.last(), Some(TrackEvent::Removed(VIDEO))));
+    let frame = Frame::<Opaque>::new(at(2_000), Bytes::from_static(&[0, 0, 1, 0xb3]));
+    chain.push(TrackEvent::frame(VIDEO, frame), &mut out);
+    chain.push(TrackEvent::Removed(VIDEO), &mut out);
+    assert_eq!(out.len(), 3, "dropped, and removed only once");
+}
+
+#[test]
+fn late_items_are_dropped_and_a_jump_ahead_anchors_anew() {
+    let start = Instant::now();
+    let wall = Rc::new(Cell::new(start));
+    let clock = {
+        let wall = wall.clone();
+        move || wall.get()
+    };
+    let mut chain = drop_late_with(Duration::from_millis(200), clock);
+    let mut out = Vec::new();
+    let mut push =
+        |pts: i64, seen: u64, flags: FrameFlags, out: &mut Vec<Frame<H264>>| {
+            wall.set(start + Duration::from_millis(seen));
+            chain.push(picture(pts, &[SLICE]).with_flags(flags), out);
+        };
+    let plain = FrameFlags::NONE;
+    push(0, 0, plain, &mut out); // anchors
+    push(40, 40, plain, &mut out);
+    push(80, 400, plain, &mut out); // 320 ms late
+    push(120, 410, plain, &mut out); // 290 ms late
+    push(600, 420, plain, &mut out); // 180 ms early: kept, still anchored
+    push(1_000, 430, plain, &mut out); // 570 ms early: anchors anew
+    push(1_040, 500, plain, &mut out); // 30 ms late, against the new anchor
+    push(1_080, 800, plain, &mut out); // 280 ms late
+    push(9_000, 810, FrameFlags::DISCONTINUITY, &mut out); // anchors anew
+    push(9_040, 850, plain, &mut out);
+    let kept: Vec<_> = out.iter().map(|frame| frame.pts).collect();
+    assert_eq!(
+        kept,
+        [
+            at(0),
+            at(40),
+            at(600),
+            at(1_000),
+            at(1_040),
+            at(9_000),
+            at(9_040)
+        ]
+    );
+    assert_eq!(chain.dropped(), 3);
 }
 
 /// Copies the SEI NAL units of H.264 access units into a data track of their
@@ -203,6 +417,37 @@ fn forks_tee_inputs_to_both_branches() {
     let mut out = Vec::new();
     tee.push(Bytes::from_static(&[0x47; 188]), &mut out);
     assert_eq!(out, [("raw", 188), ("demux", 188)]);
+}
+
+#[test]
+fn an_optional_stage_runs_or_passes_its_inputs_through() {
+    /// Doubles each input, and emits a 0 when flushed.
+    struct Double;
+
+    impl Stage for Double {
+        type In = u32;
+        type Out = u32;
+
+        fn push(&mut self, input: u32, out: &mut impl Emit<u32>) {
+            out.emit(2 * input);
+        }
+
+        fn flush(&mut self, out: &mut impl Emit<u32>) {
+            out.emit(0);
+        }
+    }
+
+    let run = |stage: Option<Double>| {
+        let mut chain = stage.then(None::<Double>);
+        let mut out = Vec::new();
+        for input in [1, 2, 3] {
+            chain.push(input, &mut out);
+        }
+        chain.flush(&mut out);
+        out
+    };
+    assert_eq!(run(Some(Double)), [2, 4, 6, 0], "run, flush included");
+    assert_eq!(run(None), [1, 2, 3], "left out");
 }
 
 fn never() -> impl Emit<Infallible> {

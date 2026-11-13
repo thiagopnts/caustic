@@ -55,6 +55,8 @@ async fn run(moq: caustic::moq::moq_tokio::Server) -> Result<(), Box<dyn std::er
 | `srt` | `surto` | SRT in pure Rust |
 | `libsrt` | `libsrt-rs` | SRT over native libsrt, with the same API as `srt` |
 | `moq` | `refract` | MoQ through moq-dev's crates |
+| `gpu::cuda` | `lens-cuda` | NVDEC decoding, NVENC encoding, pictures in GPU memory, and kernels on them |
+| `vision` | `retina` | ONNX models on GPU pictures, and face detection, recognition, swapping, and restoration as stages |
 
 Switching SRT stacks is a change of path, from `caustic::srt` to
 `caustic::libsrt`. The READMEs of the crates underneath describe each in
@@ -77,6 +79,13 @@ as fast as the disk allows into a file. `RUST_LOG=info` logs what they do,
 including the fingerprint of the certificate a MoQ server makes, which
 browsers pin.
 
+`gpu_transcode`, with the `cuda` feature, transcodes the video of what an
+encoder pushes over SRT to H.264 on the GPU, between two hubs: NVDEC and
+NVENC under waveguide's `Supervisor::process`, with audio and cues passed
+through. Its arguments go through clap; `--help` lists them. A test runs
+the same transcode over bdtss's 1080p clip and checks every track is
+shifted by the same amount, so the output plays in sync.
+
 ## Features
 
 - `srt` (default): `caustic::srt`, SRT listeners and callers for the
@@ -86,6 +95,12 @@ browsers pin.
   aws-lc-rs.
 - `libsrt`: `caustic::libsrt`, the same SRT listeners and callers over
   native libsrt, which it links; it needs libsrt's development headers.
+- `cuda`: `caustic::gpu::cuda`, decoding on NVDEC and encoding on NVENC,
+  with pictures in GPU memory. The NVIDIA driver is loaded at run time, so
+  it builds anywhere, and opening a device says where there is no driver.
+- `vision`: `caustic::vision`, ONNX models on GPU pictures, and face models,
+  InsightFace's, AlphaFace, and GFPGAN, as stages. ONNX Runtime is loaded at
+  run time too. It implies `cuda`.
 - `serde`: serialization for the TS, SCTE-35, and caption types.
 - `tracing`: spans from every crate underneath.
 

@@ -1,0 +1,27 @@
+[package]
+name = "mirage"
+description = "Live face swap on caustic: the faces in a video stream replaced with the face in a photo, on an NVIDIA GPU."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords = ["face-swap", "video", "streaming", "cuda", "srt"]
+categories = ["multimedia::video", "command-line-utilities"]
+readme = "README.md"
+
+[features]
+default = []
+tracing = ["caustic/tracing", "diffract/tracing", "retina/tracing"]
+
+[dependencies]
+caustic = { path = "../caustic", version = "0.1.0", features = ["srt", "moq", "cuda"] }
+clap.workspace = true
+diffract = { path = "../diffract", version = "0.1.0" }
+log.workspace = true
+retina = { path = "../retina", version = "0.1.0" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
+url = "2.5"
+
+[lints]
+workspace = true

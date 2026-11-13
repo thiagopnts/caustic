@@ -1,0 +1,17 @@
+Test fixtures for lens-cuda, sized for NVDEC, which decodes HEVC from
+144x144 and AV1 from 128x128 up.
+
+Generated with FFmpeg n9.0 from its synthetic sources, with no third-party
+content:
+
+  h264_bframes.ts    testsrc2 320x180 at 30000/1001, 32 frames, libx264
+                     -preset veryfast -bf 2 -g 60, in MPEG-TS, so frames
+                     reorder and carry their own presentation times
+  hevc_2997.h265     testsrc2 320x180 at 30000/1001, 24 frames, libx265
+                     -preset ultrafast bframes=2:keyint=12:min-keyint=12:
+                     scenecut=0:open-gop=0, so frames reorder
+  hevc_main10.h265   testsrc2 320x180 at 30000/1001, 6 frames, yuv420p10le,
+                     libx265 -preset ultrafast keyint=6:min-keyint=6:
+                     scenecut=0:open-gop=0
+  av1_25.obu         testsrc2 320x180 at 25 fps, 12 frames, libaom-av1
+                     -cpu-used 8 -g 6, in the low-overhead OBU format

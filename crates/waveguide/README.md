@@ -82,6 +82,19 @@ async fn serve(shutdown: Shutdown) -> Result<(), Box<dyn std::error::Error>> {
   the same terms: an input task on a reactor of its own, ending soon after
   shutdown, and an output task on the runtime that runs `run`, started
   before the inputs and ending once its hub closes.
+- `process` runs a stage between hubs. It reads a broadcast of one hub in
+  decode order and publishes what the stage makes of it as a broadcast of
+  another, such as a transcode built from `lumen::stage::transcode`.
+  - The stage is built once on its own reactor, so it need not be `Send`;
+    a GPU stage there runs as on a device worker.
+  - `Lag::Lossless` takes every frame and ends with its source, as a file
+    job does. Any other lag is live: it skips ahead when the stage falls
+    behind, and follows its source from broadcast to broadcast.
+  - Frames lose their discontinuities on the way out, since the source's
+    timeline is continuous already. The target hub's rebase should only
+    shift, with a `max_step` longer than any skip.
+  - The source hub stays apart from outputs that serve every broadcast,
+    as MoQ servers do.
 - Each input runs on a reactor of its own: a thread with a single-threaded
   Tokio runtime, where its sockets, its sessions, and their chains share a
   core, with no wakeups across threads per packet. Outputs run on the

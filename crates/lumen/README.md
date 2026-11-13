@@ -34,9 +34,17 @@ fn rebase(config: AacConfig) -> Vec<TrackEvent> {
   cannot reach a CPU stage without an explicit copy.
 - `track`: `TrackEvent`, and `TrackTable`, which turns each version of a PMT or
   catalog into track additions and removals.
-- `stage`: `Stage::then` fuses, `map_codec` and `derive` work per track,
-  `isolate` moves heavy work to its own thread, and `drive` accepts only
-  `Inline` chains.
+- `stage`: `Stage::then` fuses, and `isolate` moves heavy work to its own
+  thread. `drive` accepts only `Inline` chains. Three stages work per track:
+  - `map_codec` rewrites a codec's tracks in place;
+  - `transcode` re-codes the tracks it takes into another codec, as a GPU
+    decode and encode does;
+  - `derive` extracts tracks of their own.
+
+  `retain` keeps only the tracks it accepts, and `drop_late` sheds what
+  falls behind the wall clock in live pipelines. An `Option` of a stage is a
+  stage too, which passes its inputs on as they came when it is `None`: a
+  step a pipeline may leave out.
 - `timeline`: `Rebase` gives every track of a broadcast one continuous
   timeline across discontinuities and reconnects; a source that reconnects
   emits `TrackEvent::Discontinuity`, and the timeline splices at the next

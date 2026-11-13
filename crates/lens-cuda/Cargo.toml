@@ -1,0 +1,29 @@
+[package]
+name = "lens-cuda"
+description = "CUDA for caustic pipelines: NVDEC decoding, NVENC encoding, and pictures in GPU memory, with the NVIDIA driver loaded at run time."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords = ["cuda", "nvenc", "nvdec", "gpu", "video"]
+categories = ["multimedia::video", "hardware-support"]
+readme = "README.md"
+
+[features]
+default = []
+tracing = ["dep:tracing", "cleave/tracing", "lumen/tracing"]
+
+[dependencies]
+bytes.workspace = true
+cleave = { path = "../cleave", version = "0.1.0", features = ["lumen"] }
+libloading = "0.8"
+log.workspace = true
+lumen = { path = "../lumen", version = "0.1.0" }
+thiserror.workspace = true
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+bdtss = { path = "../bdtss", features = ["lumen"] }
+
+[lints]
+workspace = true

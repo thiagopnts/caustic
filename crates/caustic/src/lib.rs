@@ -23,6 +23,8 @@
 //! | `srt` | `surto` | SRT in pure Rust, with the `srt` feature |
 //! | `libsrt` | `libsrt-rs` | SRT over native libsrt, with the same API, with the `libsrt` feature |
 //! | `moq` | `refract` | MoQ through moq-dev's crates, with the `moq` feature |
+//! | `gpu::cuda` | `lens-cuda` | NVDEC decoding, NVENC encoding, pictures in GPU memory, and kernels on them, with the `cuda` feature |
+//! | `vision` | `retina` | ONNX models on GPU pictures, and face detection, recognition, swapping, and restoration as stages, with the `vision` feature |
 //!
 //! Encoders publish over SRT, players ask for broadcasts over SRT, MoQ
 //! viewers get every broadcast, and one is recorded:
@@ -74,6 +76,12 @@
 //!   the adapters between broadcasts and moq-dev's.
 //! - `libsrt`: `libsrt`, the same SRT listeners and callers over native
 //!   libsrt, which it links.
+//! - `cuda`: `gpu::cuda`, decoding on NVDEC and encoding on NVENC, with
+//!   pictures in GPU memory. The NVIDIA driver is loaded at run time, so it
+//!   builds anywhere.
+//! - `vision`: `vision`, models run with ONNX Runtime on GPU pictures, and
+//!   face models, InsightFace's, AlphaFace, and GFPGAN, as stages; ONNX
+//!   Runtime is loaded at run time too. It implies `cuda`.
 //! - `serde`: serialization for the TS, SCTE-35, and caption types.
 //! - `tracing`: spans from every crate underneath.
 //!
@@ -122,3 +130,18 @@ pub use libsrt_rs as libsrt;
 #[cfg(feature = "moq")]
 #[doc(inline)]
 pub use refract as moq;
+
+/// ONNX models on GPU pictures, and face detection, recognition, swapping,
+/// and restoration as stages: `retina`.
+#[cfg(feature = "vision")]
+#[doc(inline)]
+pub use retina as vision;
+
+/// Pictures in GPU memory, and the hardware that decodes and encodes them.
+#[cfg(feature = "cuda")]
+pub mod gpu {
+    /// NVDEC decoding, NVENC encoding, and pictures in CUDA memory, with
+    /// the NVIDIA driver loaded at run time: `lens-cuda`.
+    #[doc(inline)]
+    pub use lens_cuda as cuda;
+}

@@ -110,6 +110,27 @@ fn catalog_floats_snap_back_to_exact_rates() {
 }
 
 #[test]
+fn frame_intervals_give_the_rate_they_were_stamped_at() {
+    let at = |ticks| FrameRate::from_interval(ticks, Timescale::MPEG);
+    assert_eq!(at(3_003), Some(FrameRate::FPS_29_97));
+    assert_eq!(at(3_600), Some(FrameRate::FPS_25));
+    assert_eq!(at(1_500), Some(FrameRate::FPS_60));
+    // 59.94 fps is 1501.5 ticks, rounded either way, and 23.976 is 3753.75.
+    assert_eq!(at(1_501), Some(FrameRate::FPS_59_94));
+    assert_eq!(at(1_502), Some(FrameRate::FPS_59_94));
+    assert_eq!(at(3_754), Some(FrameRate::FPS_23_976));
+    // Not a standard rate: as measured.
+    assert_eq!(at(2_000), FrameRate::new(45, 1));
+    let millis = Timescale::new(1_000).expect("a timescale");
+    assert_eq!(
+        FrameRate::from_interval(40, millis),
+        Some(FrameRate::FPS_25)
+    );
+    assert_eq!(at(0), None);
+    assert_eq!(at(-3_003), None);
+}
+
+#[test]
 fn unwrappers_extend_wrapping_clocks() {
     let wrap = 1_u64 << 33;
     let mut pes = Unwrapper::pes();

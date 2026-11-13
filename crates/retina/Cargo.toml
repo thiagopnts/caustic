@@ -1,0 +1,31 @@
+[package]
+name = "retina"
+description = "Neural networks on caustic's GPU pictures: ONNX models on a lens-cuda device, and face detection, recognition, swapping, and restoration as stages."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+keywords = ["onnx", "cuda", "face", "vision", "video"]
+categories = ["multimedia::video", "computer-vision"]
+readme = "README.md"
+
+[features]
+default = []
+tracing = ["dep:tracing", "lens-cuda/tracing", "lumen/tracing"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+lens-cuda = { path = "../lens-cuda", version = "0.1.0" }
+libloading = "0.8"
+log.workspace = true
+lumen = { path = "../lumen", version = "0.1.0" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-29", "cuda"] }
+thiserror.workspace = true
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+bytes.workspace = true
+half.workspace = true
+
+[lints]
+workspace = true

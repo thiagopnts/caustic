@@ -72,7 +72,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::frame::FrameFlags;
+use crate::frame::{FrameFlags, Timed};
 use crate::meta::Metadata;
 use crate::time::Timestamp;
 
@@ -145,6 +145,16 @@ pub struct Picture<M: Memory> {
     pub meta: Metadata,
     /// The pixels.
     pub buffer: M::Buffer,
+}
+
+impl<M: Memory> Timed for Picture<M> {
+    fn pts(&self) -> Timestamp {
+        self.pts
+    }
+
+    fn flags(&self) -> FrameFlags {
+        self.flags
+    }
 }
 
 impl<M: Memory> Clone for Picture<M> {

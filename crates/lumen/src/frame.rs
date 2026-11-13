@@ -30,6 +30,19 @@ impl FrameFlags {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// These flags, with those in `other` cleared.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+/// What is presented at a time: frames, and the pictures decoded from them.
+pub trait Timed {
+    /// The presentation time.
+    fn pts(&self) -> Timestamp;
+    /// The frame's properties.
+    fn flags(&self) -> FrameFlags;
 }
 
 impl BitOr for FrameFlags {
@@ -79,6 +92,16 @@ pub struct Frame<C: Codec> {
     /// A configuration taking effect at this frame: a mid-stream change, or
     /// a repeat on keyframes for late joiners.
     pub config: Option<Arc<C::Config>>,
+}
+
+impl<C: Codec> Timed for Frame<C> {
+    fn pts(&self) -> Timestamp {
+        self.pts
+    }
+
+    fn flags(&self) -> FrameFlags {
+        self.flags
+    }
 }
 
 impl<C: Codec> Frame<C> {

@@ -10,6 +10,8 @@ license = "LGPL-3.0-only"
 
 [workspace.dependencies]
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
+half = "2"
 thiserror = "2"
 log = "0.4"
 memchr = "2"

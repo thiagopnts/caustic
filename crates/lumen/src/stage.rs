@@ -12,11 +12,13 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::mem::{self, Discriminant};
 use std::sync::mpsc::{self, TrySendError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use crate::codec::Codec;
-use crate::frame::Frame;
+use crate::codec::{AnyFrame, Codec, CodecParams};
+use crate::frame::{Frame, FrameFlags, Timed};
 use crate::track::{TrackEvent, TrackId, TrackInfo};
 
 /// Where a stage pushes its outputs.
@@ -195,6 +197,31 @@ where
 {
 }
 
+/// A step a pipeline may leave out without changing its type: `Some` runs
+/// its stage, and `None` passes every input on as it came.
+impl<T, S> Stage for Option<S>
+where
+    S: Stage<In = T, Out = T>,
+{
+    type In = T;
+    type Out = T;
+
+    fn push(&mut self, input: T, out: &mut impl Emit<T>) {
+        match self {
+            Some(stage) => stage.push(input, out),
+            None => out.emit(input),
+        }
+    }
+
+    fn flush(&mut self, out: &mut impl Emit<T>) {
+        if let Some(stage) = self {
+            stage.flush(out);
+        }
+    }
+}
+
+impl<T, S: Inline<In = T, Out = T>> Inline for Option<S> {}
+
 /// Runs a per-track stage over every `C` track of a [`TrackEvent`] stream
 /// and passes every other track through untouched.
 ///
@@ -294,6 +321,282 @@ where
     S: Inline<In = Frame<C>, Out = Frame<C>>,
 {
 }
+
+/// Re-codes the tracks `factory` takes into `D`: each gets a stage of its
+/// own, from its frames, whatever their codec, to `D` frames, and is
+/// announced again as a `D` track. Every other track passes through
+/// untouched.
+///
+/// `factory` sees each announcement of a track it is not re-coding, and
+/// returns the track's stage, or `None` to leave the track alone. The new
+/// announcement keeps the track's id, timescale, parent, and language; its
+/// configuration comes with the first `D` frame that carries one. A later
+/// announcement in the same codec, such as a configuration change, keeps
+/// the stage. One in another codec flushes and retires it, and `factory`
+/// is asked again. A track's stage is flushed before its removal goes on.
+pub fn transcode<D, F, S>(factory: F) -> Transcode<D, F, S>
+where
+    D: Codec,
+    F: FnMut(&TrackInfo) -> Option<S>,
+    S: Stage<In = AnyFrame, Out = Frame<D>>,
+{
+    Transcode {
+        factory,
+        tracks: Vec::new(),
+        _codec: PhantomData,
+    }
+}
+
+/// See [`transcode`].
+pub struct Transcode<D, F, S> {
+    factory: F,
+    tracks: Vec<Recoded<S>>,
+    _codec: PhantomData<fn() -> D>,
+}
+
+/// A track being re-coded, and the codec it comes in.
+struct Recoded<S> {
+    id: TrackId,
+    from: Discriminant<CodecParams>,
+    stage: S,
+}
+
+impl<D, F, S> Transcode<D, F, S>
+where
+    D: Codec,
+    S: Stage<In = AnyFrame, Out = Frame<D>>,
+{
+    fn retire(&mut self, index: usize, out: &mut impl Emit<TrackEvent>) {
+        let Recoded { id, mut stage, .. } = self.tracks.swap_remove(index);
+        stage.flush(&mut |frame: Frame<D>| out.emit(TrackEvent::frame(id, frame)));
+    }
+}
+
+/// `info`, announced as a `D` track whose configuration is not known yet.
+fn recoded<D: Codec>(info: TrackInfo) -> TrackInfo {
+    TrackInfo {
+        params: D::params(None),
+        ..info
+    }
+}
+
+impl<D, F, S> Stage for Transcode<D, F, S>
+where
+    D: Codec,
+    F: FnMut(&TrackInfo) -> Option<S>,
+    S: Stage<In = AnyFrame, Out = Frame<D>>,
+{
+    type In = TrackEvent;
+    type Out = TrackEvent;
+
+    fn push(&mut self, event: TrackEvent, out: &mut impl Emit<TrackEvent>) {
+        match event {
+            TrackEvent::Added(info) => {
+                let from = mem::discriminant(&info.params);
+                if let Some(index) =
+                    self.tracks.iter().position(|track| track.id == info.id)
+                {
+                    if self.tracks[index].from == from {
+                        out.emit(TrackEvent::Added(recoded::<D>(info)));
+                        return;
+                    }
+                    log::debug!("track {} changed codec, so its stage retires", info.id);
+                    self.retire(index, out);
+                }
+                match (self.factory)(&info) {
+                    Some(stage) => {
+                        self.tracks.push(Recoded {
+                            id: info.id,
+                            from,
+                            stage,
+                        });
+                        out.emit(TrackEvent::Added(recoded::<D>(info)));
+                    }
+                    None => out.emit(TrackEvent::Added(info)),
+                }
+            }
+            TrackEvent::Frame(id, frame) => {
+                match self.tracks.iter_mut().find(|track| track.id == id) {
+                    Some(track) => track.stage.push(frame, &mut |frame: Frame<D>| {
+                        out.emit(TrackEvent::frame(id, frame))
+                    }),
+                    None => out.emit(TrackEvent::Frame(id, frame)),
+                }
+            }
+            TrackEvent::Removed(id) => {
+                if let Some(index) = self.tracks.iter().position(|track| track.id == id) {
+                    self.retire(index, out);
+                }
+                out.emit(TrackEvent::Removed(id));
+            }
+            TrackEvent::Discontinuity => out.emit(TrackEvent::Discontinuity),
+        }
+    }
+
+    fn flush(&mut self, out: &mut impl Emit<TrackEvent>) {
+        for track in &mut self.tracks {
+            let id = track.id;
+            track
+                .stage
+                .flush(&mut |frame: Frame<D>| out.emit(TrackEvent::frame(id, frame)));
+        }
+    }
+}
+
+impl<D, F, S> Inline for Transcode<D, F, S>
+where
+    D: Codec,
+    F: FnMut(&TrackInfo) -> Option<S>,
+    S: Inline<In = AnyFrame, Out = Frame<D>>,
+{
+}
+
+/// Keeps the tracks `keep` accepts, and drops every event of the others.
+///
+/// `keep` sees each announcement, including those of tracks it kept
+/// before, so a choice it makes once, such as the first video track, must
+/// accept that track again. A kept track that a later announcement no
+/// longer passes is removed.
+pub fn retain<F: FnMut(&TrackInfo) -> bool>(keep: F) -> Retain<F> {
+    Retain {
+        keep,
+        kept: Vec::new(),
+    }
+}
+
+/// See [`retain`].
+pub struct Retain<F> {
+    keep: F,
+    kept: Vec<TrackId>,
+}
+
+impl<F: FnMut(&TrackInfo) -> bool> Stage for Retain<F> {
+    type In = TrackEvent;
+    type Out = TrackEvent;
+
+    fn push(&mut self, event: TrackEvent, out: &mut impl Emit<TrackEvent>) {
+        match event {
+            TrackEvent::Added(info) => {
+                let kept = self.kept.iter().position(|id| *id == info.id);
+                match ((self.keep)(&info), kept) {
+                    (true, None) => {
+                        self.kept.push(info.id);
+                        out.emit(TrackEvent::Added(info));
+                    }
+                    (true, Some(_)) => out.emit(TrackEvent::Added(info)),
+                    (false, Some(index)) => {
+                        self.kept.swap_remove(index);
+                        out.emit(TrackEvent::Removed(info.id));
+                    }
+                    (false, None) => {}
+                }
+            }
+            TrackEvent::Frame(id, frame) => {
+                if self.kept.contains(&id) {
+                    out.emit(TrackEvent::Frame(id, frame));
+                }
+            }
+            TrackEvent::Removed(id) => {
+                if let Some(index) = self.kept.iter().position(|kept| *kept == id) {
+                    self.kept.swap_remove(index);
+                    out.emit(TrackEvent::Removed(id));
+                }
+            }
+            TrackEvent::Discontinuity => out.emit(TrackEvent::Discontinuity),
+        }
+    }
+}
+
+impl<F: FnMut(&TrackInfo) -> bool> Inline for Retain<F> {}
+
+/// Drops what comes more than `budget` behind the wall clock, so a live
+/// pipeline that falls behind sheds work rather than piling up delay: a
+/// stage in front of the expensive ones, after any decoder, which must see
+/// every frame.
+///
+/// The first item, and each one flagged `DISCONTINUITY`, anchors media time
+/// to the wall clock. An item is late when more wall time than media time
+/// has passed since the anchor, by more than `budget`. One that is ahead by
+/// more than `budget`, as after its source skipped forward, anchors anew.
+pub fn drop_late<T: Timed>(budget: Duration) -> DropLate<T, fn() -> Instant> {
+    drop_late_with(budget, Instant::now)
+}
+
+/// [`drop_late`], reading the wall clock from `clock`.
+pub fn drop_late_with<T, K>(budget: Duration, clock: K) -> DropLate<T, K>
+where
+    T: Timed,
+    K: FnMut() -> Instant,
+{
+    DropLate {
+        budget: i128::try_from(budget.as_nanos()).unwrap_or(i128::MAX),
+        clock,
+        anchor: None,
+        dropped: 0,
+        behind: false,
+        _item: PhantomData,
+    }
+}
+
+/// See [`drop_late`].
+pub struct DropLate<T, K> {
+    budget: i128,
+    clock: K,
+    /// A media time, in nanoseconds, and the wall time it was seen at.
+    anchor: Option<(i128, Instant)>,
+    dropped: u64,
+    behind: bool,
+    _item: PhantomData<fn(T)>,
+}
+
+impl<T, K> DropLate<T, K> {
+    /// How many items were dropped so far.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+impl<T: Timed, K: FnMut() -> Instant> Stage for DropLate<T, K> {
+    type In = T;
+    type Out = T;
+
+    fn push(&mut self, item: T, out: &mut impl Emit<T>) {
+        let now = (self.clock)();
+        let media = item.pts().as_nanos();
+        let lateness = match self.anchor {
+            Some((origin, seen)) if !item.flags().contains(FrameFlags::DISCONTINUITY) => {
+                let wall = i128::try_from(now.duration_since(seen).as_nanos())
+                    .unwrap_or(i128::MAX);
+                wall - (media - origin)
+            }
+            _ => {
+                self.anchor = Some((media, now));
+                0
+            }
+        };
+        if lateness > self.budget {
+            self.dropped += 1;
+            if !self.behind {
+                self.behind = true;
+                log::warn!(
+                    "falling behind: dropping what is more than {} ms late",
+                    self.budget / 1_000_000
+                );
+            }
+            return;
+        }
+        if self.behind {
+            self.behind = false;
+            log::info!("caught up, after dropping {} so far", self.dropped);
+        }
+        if lateness < -self.budget {
+            self.anchor = Some((media, now));
+        }
+        out.emit(item);
+    }
+}
+
+impl<T: Timed, K: FnMut() -> Instant> Inline for DropLate<T, K> {}
 
 /// The output of a deriving stage: the (possibly rewritten) parent frame, or
 /// a frame of the derived track.

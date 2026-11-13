@@ -11,6 +11,8 @@ readme = "README.md"
 
 [features]
 default = ["srt", "moq"]
+cuda = ["dep:lens-cuda"]
+vision = ["cuda", "dep:retina"]
 libsrt = ["dep:libsrt-rs", "libsrt-rs/waveguide"]
 moq = ["dep:refract", "refract/waveguide"]
 serde = ["bdtss/serde", "beacon/serde", "insubs/serde"]
@@ -20,10 +22,12 @@ tracing = [
     "beacon/tracing",
     "cleave/tracing",
     "insubs/tracing",
+    "lens-cuda?/tracing",
     "libsrt-rs?/tracing",
     "lumen/tracing",
     "radiant/tracing",
     "refract?/tracing",
+    "retina?/tracing",
     "surto?/tracing",
     "waveguide/tracing",
 ]
@@ -33,14 +37,17 @@ bdtss = { path = "../bdtss", version = "0.1.0", features = ["waveguide"] }
 beacon = { path = "../beacon", version = "0.1.0", features = ["lumen"] }
 cleave = { path = "../cleave", version = "0.1.0", features = ["lumen"] }
 insubs = { path = "../insubs", version = "0.1.0" }
+lens-cuda = { path = "../lens-cuda", version = "0.1.0", optional = true }
 libsrt-rs = { path = "../libsrt-rs", version = "0.1.0", default-features = false, optional = true }
 lumen = { path = "../lumen", version = "0.1.0" }
 radiant = { path = "../radiant", version = "0.1.0" }
 refract = { path = "../refract", version = "0.1.0", optional = true }
+retina = { path = "../retina", version = "0.1.0", optional = true }
 surto = { path = "../surto", version = "0.1.0", default-features = false, optional = true }
 waveguide = { path = "../waveguide", version = "0.1.0" }
 
 [dev-dependencies]
+clap.workspace = true
 log.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 tracing-subscriber.workspace = true
@@ -79,6 +86,10 @@ required-features = ["moq"]
 [[example]]
 name = "moq_to_moq"
 required-features = ["moq"]
+
+[[example]]
+name = "gpu_transcode"
+required-features = ["srt", "cuda"]
 
 [lints]
 workspace = true

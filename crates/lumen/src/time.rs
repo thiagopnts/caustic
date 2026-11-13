@@ -246,6 +246,26 @@ impl FrameRate {
         // In range: `fps` is positive and at most 4e6, so this is at most 4e9.
         Self::new((fps * 1_000.0).round() as u32, 1_000)
     }
+
+    /// The rate of frames `ticks` of `scale` apart: a standard rate within
+    /// half a percent, since a clock rounds NTSC intervals to whole ticks
+    /// (59.94 fps alternates 1501 and 1502 ticks of 90 kHz), otherwise the
+    /// measured rate to a thousandth of a frame. `None` for an interval that
+    /// is not positive.
+    pub fn from_interval(ticks: i64, scale: Timescale) -> Option<Self> {
+        if ticks <= 0 {
+            return None;
+        }
+        let fps = f64::from(scale.hz()) / ticks as f64;
+        let off = |rate: &Self| (rate.as_f64() - fps).abs() / fps;
+        match Self::STANDARD
+            .into_iter()
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+        {
+            Some(rate) if off(&rate) < 0.005 => Some(rate),
+            _ => Self::from_f64(fps),
+        }
+    }
 }
 
 /// `num / den` rounded to the nearest integer, ties away from zero; `den > 0`.
